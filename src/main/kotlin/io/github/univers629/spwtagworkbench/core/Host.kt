@@ -155,9 +155,14 @@ object Host {
     /**
      * 宿主播放条底栏占用的高度（dp）。
      *
-     * 取自宿主编译期常量：非浮动 74dp；浮动胶囊 16 + 64 + 24 = 104dp。
-     * 开关在未混淆的 `com.xuncorp.voxzen.util.AppConfig.floatingMiniPlayer`，默认 true。
-     * 读不到时按 104dp 保守预留。
+     * 只算**底栏自己占的那一块**，不含它与内容之间那段留白：
+     * - 非浮动底栏：74dp（贴窗口底边）；
+     * - 浮动胶囊：底边距 24 + 胶囊 64 = 88dp，胶囊顶边就在这个高度上。
+     *
+     * 之前浮动胶囊按 16 + 64 + 24 = 104dp 预留，把胶囊上方那段间距也计入，
+     * 内容底部因此多留一段空白。开关在未混淆的
+     * `com.xuncorp.voxzen.util.AppConfig.floatingMiniPlayer`，默认 true。
+     * 读不到时按浮动胶囊处理。
      */
     fun miniPlayerReservedDp(): Int {
         val floating = guard("AppConfig.floatingMiniPlayer") {
@@ -170,8 +175,37 @@ object Host {
         } ?: null
         return when (floating) {
             false -> 74
-            true -> 104
-            null -> 104
+            true -> 88
+            null -> 88
+        }
+    }
+
+    /**
+     * 播放条对宽视图的占位方式。
+     *
+     * @param heightDp 底栏自身占用的高度，见 [miniPlayerReservedDp]
+     * @param floating 是否是浮动胶囊：贴底底栏必须整块让开；浮动胶囊是悬浮在内容之上的，
+     *   内容可以铺到窗口底边，只在滚动末尾留出它的高度即可
+     */
+    data class PlayerBarInset(
+        val heightDp: Int,
+        val floating: Boolean,
+    )
+
+    /** 读取播放条的占位信息；`floatingMiniPlayer` 读不到时按浮动胶囊处理。 */
+    fun playerBarInset(): PlayerBarInset {
+        val floating = guard("AppConfig.floatingMiniPlayer") {
+            val cls = Class.forName("com.xuncorp.voxzen.util.AppConfig", false, loader)
+            val instance = cls.getField("INSTANCE").get(null)
+            val prop = instance.javaClass.methods.firstOrNull {
+                it.name == "getFloatingMiniPlayer"
+            }
+            prop?.invoke(instance) as? Boolean
+        } ?: null
+        return when (floating) {
+            false -> PlayerBarInset(heightDp = 74, floating = false)
+            true -> PlayerBarInset(heightDp = 88, floating = true)
+            null -> PlayerBarInset(heightDp = 88, floating = true)
         }
     }
 

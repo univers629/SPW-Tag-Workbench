@@ -315,4 +315,109 @@ object HostPointResolver {
             "getter '$getter' has descriptor ${method.descriptor}, expected $GETTER_DESCRIPTOR"
         }
     }
+
+    // ── Salt Layer：整个内容区的容器 ─────────────────────────────────────────
+
+    /**
+     * 内容区容器（Salt Layer）的调用点。
+     *
+     * [ownerInternal] / [methodName] 是被替换的方法（混淆名，每次发版可能变），
+     * [inClass] 是 Hook 注册用的调用方（JVM 名），[descriptor] 用于解析转发用的反射方法。
+     */
+    data class LayerSite(
+        val ownerInternal: String,
+        val methodName: String,
+        val inClass: String,
+        val descriptor: String,
+    )
+
+    /**
+     * Salt Layer 的描述符：`(Modifier, boolean, Function3, Composer, int, int)`。
+     *
+     * 后两个 int 是 Compose 编译器追加的 changed mask，反射转发时传 0。
+     */
+    const val LAYER_DESCRIPTOR =
+        "(Landroidx/compose/ui/Modifier;ZLkotlin/jvm/functions/Function3;" +
+            "Landroidx/compose/runtime/Composer;II)V"
+
+    /** 注册用的源级参数类型（Composer 与 changed mask 由编译器追加，不列在这里）。 */
+    val LAYER_PARAMETER_TYPES =
+        listOf("androidx.compose.ui.Modifier", "boolean", "kotlin.jvm.functions.Function3")
+
+    /** 窗口装饰的引用方：Layer 方法体里会调用它。 */
+    private const val DRAW_MODIFIER = "androidx/compose/ui/draw/DrawModifierKt"
+
+    /**
+     * 在已建索引的宿主字节码里发现 Salt Layer 调用点。
+     *
+     * 判据（全部来自 1.19.3 实测，见 issue #4 的 layer 方案）：
+     * 1. 导航调用点所在类唯一（与 [discoverNavCaller] 同一判据）；
+     * 2. 该类里对 Layer 描述符的调用点唯一；
+     * 3. 目标方法是 `static`；
+     * 4. 目标方法体里既调用 Layer 描述符自身、又引用窗口装饰（`DrawModifierKt`）。
+     *
+     * 判据 3、4 用来排除同名同签名的无关方法：实测全库有 3 个方法匹配描述符，
+     * 只有这一个是内容区容器。
+     */
+    fun discoverLayerSite(index: TitlebarDiscovery.HostBytecodeIndex): LayerSite? = discoverLayerSiteIn(index.methods)
+
+    /** 纯函数版本：索引直接以方法表注入，便于单元测试。 */
+    fun discoverLayerSiteIn(
+        methods: List<TitlebarDiscovery.HostMethodBody>,
+        navInternal: String = NAV_CLASS_INTERNAL,
+        navMethod: String = NAV_METHOD,
+        layerDescriptor: String = LAYER_DESCRIPTOR,
+        drawModifier: String = DRAW_MODIFIER,
+    ): LayerSite? {
+        val navCallers =
+            methods
+                .filter { body ->
+                    body.method.owner != navInternal &&
+                        body.calls.any { it.owner == navInternal && it.name == navMethod }
+                }.map { it.method.owner }
+                .distinct()
+        if (navCallers.size != 1) {
+            Diag.log("host-points: layer 发现失败，nav callers 候选 ${navCallers.size} 个")
+            return null
+        }
+        val caller = navCallers.single()
+        val bodies = methods.filter { it.method.owner == caller }
+        val layerCalls =
+            bodies
+                .flatMap { it.calls }
+                .filter { it.descriptor == layerDescriptor }
+                .distinct()
+        if (layerCalls.size != 1) {
+            Diag.log("host-points: layer 发现失败，调用方 $caller 里 Layer 调用点 ${layerCalls.size} 个")
+            return null
+        }
+        val target = layerCalls.single()
+        val body = methods.firstOrNull { it.method == target } ?: return null
+        if (!body.isStatic) {
+            Diag.log("host-points: layer 发现失败，${target.owner}.${target.name} 不是 static")
+            return null
+        }
+        val callsLayer = body.calls.count { it.descriptor == layerDescriptor }
+        val drawsDecoration = body.calls.count { it.owner == drawModifier }
+        if (callsLayer == 0 || drawsDecoration == 0) {
+            Diag.log(
+                "host-points: layer 发现失败，结构不符（Layer=$callsLayer 装饰=$drawsDecoration）",
+            )
+            return null
+        }
+        val callSites = bodies.sumOf { body -> body.calls.count { it == target } }
+        if (callSites != 1) {
+            Diag.log("host-points: layer 调用点不唯一（$callSites 处）")
+            return null
+        }
+        return LayerSite(
+            ownerInternal = target.owner,
+            methodName = target.name,
+            inClass = caller.replace('/', '.'),
+            descriptor = layerDescriptor,
+        )
+    }
+
+    /** 取（或建立）索引后解析 Salt Layer；索引不可用时返回 null。 */
+    fun resolveLayer(): LayerSite? = index()?.let { discoverLayerSite(it) }
 }

@@ -50,6 +50,7 @@ import io.github.univers629.spwtagworkbench.core.Card
 import io.github.univers629.spwtagworkbench.core.Diag
 import io.github.univers629.spwtagworkbench.core.FieldBox
 import io.github.univers629.spwtagworkbench.core.Host
+import io.github.univers629.spwtagworkbench.core.LocalBottomScrollInset
 import io.github.univers629.spwtagworkbench.core.Mono
 import io.github.univers629.spwtagworkbench.core.Salt
 import io.github.univers629.spwtagworkbench.core.Settings
@@ -131,6 +132,10 @@ private fun DeskDetail(modifier: Modifier = Modifier) {
             ) {
                 CoverPane(meta, Modifier.fillMaxWidth())
                 MetadataCard(meta, Modifier.fillMaxWidth())
+                // 浮动迷你播放条悬浮在内容之上：滚动末尾留出它的高度，
+                // 内容仍可铺到窗口底边，滚到底时最后一张卡片完整可见。
+                val bottomInset = LocalBottomScrollInset.current
+                if (bottomInset > 0.dp) Spacer(Modifier.height(bottomInset))
             }
 
             // 剩余宽度全部归歌词编辑卡，不再留空
@@ -346,12 +351,23 @@ private fun LyricsEditorCard(
     // 保存按钮本身常驻，所以这里算错也不会导致入口消失。
     val changed = text != current
 
+    // 迷你播放条是悬浮覆盖层：桌面页靠滚动末尾留白让开它，但这一栏没有外层滚动容器，
+    // 编辑区本身就是视口 —— 所以要让编辑区在胶囊上方收口（卡片底色仍铺到窗口底边，
+    // 视觉上胶囊浮在卡片上）。不收口的话歌词滚到末尾时最后几行正好落在胶囊后面。
+    // 桌面 Row 已让开 10dp，这里直接用胶囊高度，与左列的滚动末尾留白对齐。
+    val bottomInset = LocalBottomScrollInset.current
+
     Card(modifier = modifier, color = pal.card, outline = pal.border) {
         Column(
             modifier =
                 Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                    .padding(
+                        start = 14.dp,
+                        top = 12.dp,
+                        end = 14.dp,
+                        bottom = if (bottomInset > 0.dp) bottomInset else 12.dp,
+                    ),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Txt(L10n.t("workbench.lyricsEditor"), size = T.heading, color = pal.text, maxLines = 1)

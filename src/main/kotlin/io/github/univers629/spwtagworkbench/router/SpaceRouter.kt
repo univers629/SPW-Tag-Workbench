@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Rect
+import io.github.univers629.spwtagworkbench.core.Diag
 
 /**
  * 宽视图空间里的五个页面。
@@ -135,6 +136,23 @@ object ShellState {
     /** 0..1。由 Shell 的动画逐帧写入。 */
     var progress by mutableStateOf(0f)
 
+    /**
+     * 展开重放计数。
+     *
+     * 参与展开动画的 `LaunchedEffect` key：一次展开如果没真正渲染（渲染入口被跳过、
+     * 或组合异常被宿主吞掉），[SpaceRouter.open] 会递增它让动画重跑一遍。
+     * 没有它时后续点击全部停在「已展开且同页」的短路分支上，只能重启恢复。
+     */
+    var expandEpoch by mutableStateOf(0)
+
+    /**
+     * 本次展开已经做过的「接管恢复」次数。
+     *
+     * 每次展开从 0 开始累加（见 [reset]）：宿主可以随时丢弃替换体，
+     * 无限重装只会反复注册钩子，所以次数由界面那边按上限截断。
+     */
+    var replaceRecoveryAttempts by mutableStateOf(0)
+
     /** 宽视图此刻是否占据内容区（含正在展开 / 正在收起）。 */
     val onScreen: Boolean get() = progress > 0.002f
 
@@ -181,6 +199,7 @@ object ShellState {
     fun reset() {
         open = false
         progress = 0f
+        replaceRecoveryAttempts = 0
     }
 }
 
@@ -273,7 +292,16 @@ object SpaceRouter {
     /** 展开宽视图（从侧栏锚点长大）。 */
     fun open(target: SpacePage = SpacePage.Desk) {
         if (ShellState.open) {
-            if (target != page) navigate(target)
+            if (target != page) {
+                navigate(target)
+                return
+            }
+            // 已展开但进度仍为 0：上一次展开没有真正渲染。重放动画，
+            // 否则点击会停在「已展开且同页」的短路分支上，界面无法呈现，也无法再次触发。
+            if (shouldReplayExpand(ShellState.open, ShellState.progress)) {
+                Diag.log("shell: 已展开但进度为 0，重放展开动画")
+                ShellState.expandEpoch += 1
+            }
             return
         }
         page = target
@@ -307,3 +335,15 @@ object SpaceRouter {
         ShellState.reset()
     }
 }
+
+/**
+ * 已展开但进度仍为 0：上一次展开没有真正渲染，需要重放动画。
+ *
+ * 展开动画由浮层推进；只要它没跑起来（渲染入口被条件跳过、组合异常被宿主吞掉等），
+ * `progress` 就停在 0，而 [SpaceRouter.open] 在「已展开且同页」时直接返回，
+ * 后续点击因此不产生任何效果。
+ */
+internal fun shouldReplayExpand(
+    isOpen: Boolean,
+    progress: Float,
+): Boolean = isOpen && progress <= 0f

@@ -57,10 +57,15 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import com.xuncorp.voxzen.ui.navigation.AppNavigation
+import io.github.univers629.spwtagworkbench.backend.host.REPLACE_RECOVERY_DELAYS_MS
+import io.github.univers629.spwtagworkbench.backend.host.REPLACE_RECOVERY_PROBE_MS
+import io.github.univers629.spwtagworkbench.backend.host.ReplaceBridge
+import io.github.univers629.spwtagworkbench.backend.host.replaceRecoveryDelayMs
 import io.github.univers629.spwtagworkbench.core.Card
 import io.github.univers629.spwtagworkbench.core.Diag
 import io.github.univers629.spwtagworkbench.core.Glyph
 import io.github.univers629.spwtagworkbench.core.Host
+import io.github.univers629.spwtagworkbench.core.LocalBottomScrollInset
 import io.github.univers629.spwtagworkbench.core.LocalPalette
 import io.github.univers629.spwtagworkbench.core.Mono
 import io.github.univers629.spwtagworkbench.core.Palette
@@ -73,16 +78,19 @@ import io.github.univers629.spwtagworkbench.core.Txt
 import io.github.univers629.spwtagworkbench.core.fabCard
 import io.github.univers629.spwtagworkbench.core.fabCardRaised
 import io.github.univers629.spwtagworkbench.core.i18n.L10n
+import io.github.univers629.spwtagworkbench.core.overlaySolid
 import io.github.univers629.spwtagworkbench.core.saltPalette
 import io.github.univers629.spwtagworkbench.data.Drafts
 import io.github.univers629.spwtagworkbench.data.Repo
 import io.github.univers629.spwtagworkbench.router.ShellState
 import io.github.univers629.spwtagworkbench.router.SpaceMetrics
+import io.github.univers629.spwtagworkbench.router.SpacePage
 import io.github.univers629.spwtagworkbench.router.SpaceRouter
 import io.github.univers629.spwtagworkbench.ui.icons.IconLog
 import io.github.univers629.spwtagworkbench.ui.library.LibraryPanel
 import io.github.univers629.spwtagworkbench.ui.sidebar.SidebarHost
 import io.github.univers629.spwtagworkbench.ui.space.SpaceCanvas
+import kotlinx.coroutines.delay
 
 internal val ShellExpandEase = CubicBezierEasing(0.20f, 0.80f, 0.16f, 1f)
 internal val ShellCollapseEase = CubicBezierEasing(0.34f, 0f, 0.30f, 1f)
@@ -196,88 +204,25 @@ fun PluginOverlay() {
     // 日志面板的显示状态。用 remember 而非 ShellState：它只是浮层里的一层遮罩
     var logOpen by remember { mutableStateOf(false) }
     val onScreen = ShellState.onScreen
-    // 宽视图与宿主内容互斥：展开时宿主内容由替换体隐藏，宽视图画在透明底上。
-    // 替换体未接管就渲染宽视图，透明页面会盖在仍然可见的宿主内容上，两套界面叠在一起。
-    // 页面本身不透明时（无窗口材质、或替换体已确认失败）不需要这个前提：
-    // 实色底已经盖住宿主内容。
+    // 材质主题下页面底色是透明的，只有宿主内容确实由替换体隐藏时才能这样叠上去；
+    // 替换体未接管就画透明页面，两套界面会互相穿透。
     val canPresent = !palette.material || ShellState.hostContentTakenOver
-    // 按值变化记录：接管转场与可呈现条件都要能看到
+    // 不能透明呈现时宽视图换实色配方：界面必须可呈现，代价是该时刻没有窗口材质。
+    // 实色配方与弹窗用的是同一套（[Palette.overlaySolid]）。
+    val shown = if (canPresent) palette else palette.overlaySolid
+    // 按值变化记录：接管转场与配色回退都要能看到
     Diag.logOnChange(
         key = "shell-presentable",
         value = "material=${palette.material} takenOver=${ShellState.hostContentTakenOver} " +
-            "forceOpaque=${Settings.forceOpaque} canPresent=$canPresent",
+            "forceOpaque=${Settings.forceOpaque} canPresent=$canPresent solid=${!canPresent}",
     ) { v -> "PluginOverlay $v" }
 
-    CompositionLocalProvider(
-        LocalPalette provides palette,
-        // **全局关掉点击波纹**。
-        //
-        // 项目里没有任何显式 ripple，用户看到「点一下向外扩散一圈」的效果
-        // 就是 clickable 默认的 Material Indication。这里统一替换成空实现，
-        // 点击行为不受影响，只是不再画那一圈。
-        androidx.compose.foundation.LocalIndication provides NoIndication,
-    ) {
-        Box(
-            modifier =
-                Modifier
-                    .fillMaxSize()
-                    .then(pageBackground(onScreen, palette)),
-        ) {
-            // 不可呈现时宽视图不进入组合：半透明界面不能叠在仍然可见的宿主内容上。
-            if (canPresent && (ShellState.open || onScreen)) {
-                WideView(onOpenLog = { logOpen = true })
-            }
-
-            SidebarHost()
-
-            if (logOpen) {
-                LogSheet(onDismiss = { logOpen = false })
-            }
-        }
-    }
-}
-
-/** 取宿主状态失败时记日志并返回 null，让调用方用兜底值继续。 */
-private inline fun <T> guardHost(
-    what: String,
-    block: () -> T,
-): T? =
-    try {
-        block()
-    } catch (e: Throwable) {
-        Diag.log("PluginOverlay: $what 取值失败 ${e.javaClass.name}: ${e.message}")
-        null
-    }
-
-/**
- * 页面底色。
- *
- * 宽视图没占屏时**必须完全透明** —— 插件界面是叠在宿主之上的浮层，
- * 铺实色会把宿主界面整块盖住（设置页、导航都点不到）。
- */
-private fun pageBackground(
-    onScreen: Boolean,
-    palette: Palette,
-): Modifier =
-    if (onScreen) {
-        Modifier.background(palette.page)
-    } else {
-        Modifier
-    }
-
-// ── 插件内设置面板状态 ───────────────────────────────────────────────────────
-
-// ── 宽视图外壳 ───────────────────────────────────────────────────────────────
-
-@Composable
-private fun WideView(onOpenLog: () -> Unit) {
-    val progress = ShellState.progress
-    val anchor = remember { SpaceMetrics.anchor() ?: SpaceMetrics.fab() }
-    var selfOrigin by remember { mutableStateOf(Offset.Zero) }
-    var libraryOpen by remember { mutableStateOf(false) }
-    var sourcesOpen by remember { mutableStateOf(false) }
-
-    LaunchedEffect(ShellState.open) {
+    // 展开 / 收起动画由浮层驱动，**不放在宽视图内部**。
+    //
+    // 宽视图的渲染与 progress 互为前提：是否渲染看 `open || onScreen`，而 onScreen 来自
+    // progress。动画若放在宽视图里，任何一次「渲染被跳过」都会让 progress 停在 0：
+    // 界面打不开，且 open() 的同页短路让后续点击全部空操作，只能重启进程。
+    LaunchedEffect(ShellState.open, ShellState.expandEpoch) {
         if (ShellState.open) {
             // 宿主配置页改完设置不会通知插件，这里补一次重读，
             // 否则「工作台主视图显示艺术家封面」这类开关改了看不到效果。
@@ -298,6 +243,138 @@ private fun WideView(onOpenLog: () -> Unit) {
             SpaceRouter.hardReset()
         }
     }
+
+    // 接管恢复：有窗口材质、宽视图已打开、但宿主内容此刻没被接管时，
+    // 把替换体装回去：只有恢复接管才能呈现透明页面，否则整页只能是实色。
+    //
+    // 次数与间隔由 [REPLACE_RECOVERY_DELAYS_MS] 固定：一次展开最多三次（1.5s / 4s / 10s），
+    // 收起即作废。重装不成功就保持实色，不影响界面可用性。
+    if (palette.material && ShellState.open && !ShellState.hostContentTakenOver) {
+        LaunchedEffect(ShellState.open, ShellState.expandEpoch) {
+            recoverReplaceComposition()
+        }
+    }
+
+    CompositionLocalProvider(
+        // 侧栏与弹窗是浮在宿主之上的小块，本来就靠材质取色，不跟着宽视图的回退变
+        LocalPalette provides palette,
+        // **全局关掉点击波纹**。
+        //
+        // 项目里没有任何显式 ripple，用户看到「点一下向外扩散一圈」的效果
+        // 就是 clickable 默认的 Material Indication。这里统一替换成空实现，
+        // 点击行为不受影响，只是不再画那一圈。
+        androidx.compose.foundation.LocalIndication provides NoIndication,
+    ) {
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .then(pageBackground(onScreen, shown)),
+        ) {
+            // 渲染入口只看「要不要显示」，不看「能不能透明呈现」：
+            // 不能透明时由 shown 换成实色配方兜底，不能因此让界面打不开。
+            if (ShellState.open || onScreen) {
+                CompositionLocalProvider(LocalPalette provides shown) {
+                    WideView(onOpenLog = { logOpen = true })
+                }
+            }
+
+            SidebarHost()
+
+            if (logOpen) {
+                LogSheet(onDismiss = { logOpen = false })
+            }
+        }
+    }
+}
+
+/**
+ * 把替换体重装回去，让宿主内容重新被接管 —— 透明页面与材质的前提。
+ *
+ * 每次装完等 [REPLACE_RECOVERY_PROBE_MS] 观察宿主是否组合了它：
+ * - 组合且接管成功：恢复透明与材质，本轮结束；
+ * - 宿主压根没调用：按下一档间隔再试；
+ * - 进了组合却没接管：组合半途失败，关掉句柄让宿主自绘，本轮不再试。
+ *
+ * 次数与间隔由 [REPLACE_RECOVERY_DELAYS_MS] 固定，计数记在
+ * [ShellState.replaceRecoveryAttempts]，收起时归零，因此一次展开最多注册三次。
+ */
+private suspend fun recoverReplaceComposition() {
+    while (true) {
+        val attempt = ShellState.replaceRecoveryAttempts
+        val delayMs = replaceRecoveryDelayMs(attempt) ?: break
+        ShellState.replaceRecoveryAttempts = attempt + 1
+        delay(delayMs)
+        if (!ShellState.open || ShellState.hostContentTakenOver) return
+        Diag.log(
+            "material: 宿主内容未被接管，重装替换体" +
+                "（第 ${attempt + 1}/${REPLACE_RECOVERY_DELAYS_MS.size} 次）",
+        )
+        if (ReplaceBridge.reinstall?.invoke() != true) continue
+        val deadline = System.currentTimeMillis() + REPLACE_RECOVERY_PROBE_MS
+        while (System.currentTimeMillis() < deadline) {
+            if (ShellState.hostContentTakenOver) {
+                Diag.log("material: 重装后已接管，恢复透明与材质")
+                return
+            }
+            delay(REPLACE_RECOVERY_PROBE_MS / 5)
+        }
+        // reinstall 前把组合计数清零，这里非零说明宿主进入过替换体
+        if (ShellState.replaceInvocations == 0) {
+            Diag.log("material: 重装后宿主未组合替换体")
+            continue
+        }
+        Diag.log("material: 重装后组合未完成，关闭替换（界面保持不透明）")
+        ReplaceBridge.close?.invoke()
+        return
+    }
+    Diag.log("material: 接管恢复用尽 ${REPLACE_RECOVERY_DELAYS_MS.size} 次，本次展开保持不透明")
+}
+
+/** 取宿主状态失败时记日志并返回 null，让调用方用兜底值继续。 */
+private inline fun <T> guardHost(
+    what: String,
+    block: () -> T,
+): T? =
+    try {
+        block()
+    } catch (e: Throwable) {
+        Diag.log("PluginOverlay: $what 取值失败 ${e.javaClass.name}: ${e.message}")
+        null
+    }
+
+/**
+ * 页面底色。
+ *
+ * 宽视图没占屏时**必须完全透明**：插件界面是叠在宿主之上的浮层，
+ * 铺实色会把宿主界面整块盖住（设置页、导航都点不到）。
+ *
+ * 占屏时用传进来的配色画底。该配色可能是实色回退配方（宿主内容未被接管时），
+ * 此时 `page` 本身就不透明，正好挡住宿主内容。
+ */
+private fun pageBackground(
+    onScreen: Boolean,
+    palette: Palette,
+): Modifier =
+    if (onScreen) {
+        Modifier.background(palette.page)
+    } else {
+        Modifier
+    }
+
+// ── 插件内设置面板状态 ───────────────────────────────────────────────────────
+
+// ── 宽视图外壳 ───────────────────────────────────────────────────────────────
+
+@Composable
+private fun WideView(onOpenLog: () -> Unit) {
+    // 展开 / 收起动画由外层 [PluginOverlay] 驱动，这里只读结果 ——
+    // 放在本组件里会让渲染与 progress 互为前提（见 PluginOverlay 的说明）。
+    val progress = ShellState.progress
+    val anchor = remember { SpaceMetrics.anchor() ?: SpaceMetrics.fab() }
+    var selfOrigin by remember { mutableStateOf(Offset.Zero) }
+    var libraryOpen by remember { mutableStateOf(false) }
+    var sourcesOpen by remember { mutableStateOf(false) }
 
     // 内容透明度自展开一开始就跟着变化，不再有 0→0.45 期间 alpha 恒定 0.35 的死区
     val damping = progress.coerceIn(0f, 1f)
@@ -373,17 +450,29 @@ private fun WideView(onOpenLog: () -> Unit) {
                     onOpenLog = onOpenLog,
                     onClose = { SpaceRouter.closeShell() },
                 )
-                // 中间页底部留出宿主播放条高度：宿主底栏浮在内容之上，不留就被遮挡。
-                // 两个侧栏（曲库列 / 右侧面板）贴满高度，不受影响。
-                val reservedDp = remember { Host.miniPlayerReservedDp() }
-                Diag.logOnce("mini-player-inset", "底栏预留高度=" + reservedDp + "dp")
-                Box(
-                    Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(bottom = reservedDp.dp),
-                ) {
-                    SpaceCanvas()
+                // 宿主播放条的占位方式由宿主的「浮动迷你播放条」开关决定：
+                // - 贴底底栏：整块让开，内容到条上方为止；
+                // - 浮动胶囊：内容铺到窗口底边，只在滚动末尾留出它的高度，
+                //   滚到底时最后一条不会被胶囊压住。
+                val bar = remember { Host.playerBarInset() }
+                Diag.logOnce(
+                    "mini-player-inset",
+                    "底栏高度=" + bar.heightDp + "dp floating=" + bar.floating,
+                )
+                // 只有主视图（工作台桌面）铺到底：专题页内容更满，仍整块让开。
+                val deskPage = SpaceRouter.page == SpacePage.Desk
+                val fullBleed = bar.floating && deskPage
+                val layoutBottom = if (fullBleed) 0.dp else bar.heightDp.dp
+                val scrollInset = if (fullBleed) bar.heightDp.dp else 0.dp
+                CompositionLocalProvider(LocalBottomScrollInset provides scrollInset) {
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(bottom = layoutBottom),
+                    ) {
+                        SpaceCanvas()
+                    }
                 }
             }
         }

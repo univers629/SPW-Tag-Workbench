@@ -5,13 +5,17 @@
 
 package io.github.univers629.spwtagworkbench
 
+import androidx.compose.runtime.Composable
 import com.xuncorp.spw.workshop.api.PluginContext
 import com.xuncorp.spw.workshop.api.PluginPermission
 import com.xuncorp.spw.workshop.api.SpwPlugin
 import com.xuncorp.spw.workshop.api.WorkshopApi
+import com.xuncorp.spw.workshop.api.hook.ComposableHook
+import com.xuncorp.spw.workshop.api.hook.UiHookCall
 import io.github.univers629.spwtagworkbench.backend.host.HostHookPoints
 import io.github.univers629.spwtagworkbench.backend.host.HostPointResolver
 import io.github.univers629.spwtagworkbench.backend.host.HostVersion
+import io.github.univers629.spwtagworkbench.backend.host.ReplaceBridge
 import io.github.univers629.spwtagworkbench.backend.host.TitlebarDiscovery
 import io.github.univers629.spwtagworkbench.core.Diag
 import io.github.univers629.spwtagworkbench.core.HostLanguage
@@ -23,6 +27,8 @@ import io.github.univers629.spwtagworkbench.router.ShellState
 import io.github.univers629.spwtagworkbench.router.SpacePage
 import io.github.univers629.spwtagworkbench.router.SpaceRouter
 import io.github.univers629.spwtagworkbench.ui.HostPassthrough
+import io.github.univers629.spwtagworkbench.ui.LayerForwarder
+import io.github.univers629.spwtagworkbench.ui.LayerHost
 import io.github.univers629.spwtagworkbench.ui.PluginOverlay
 import io.github.univers629.spwtagworkbench.ui.titlebar.TitlebarEntry
 import io.github.univers629.spwtagworkbench.ui.titlebar.TitlebarHost
@@ -45,6 +51,17 @@ class MainPlugin(
 ) : SpwPlugin(pluginContext) {
     /** 替换体句柄（replace 模式）。 */
     private var replaceHandle: AutoCloseable? = null
+
+    /** 宿主是否有窗口材质。没材质时页面本来就是实色，不需要接管内容区。 */
+    private var materialAvailable = false
+
+    /** 内容区接管方式：整层容器（Salt Layer）优先，退回到替换 `AppNavigation`。 */
+    private enum class ReplaceMode { NONE, LAYER, NAV }
+
+    private var replaceMode = ReplaceMode.NONE
+
+    /** Salt Layer 路线失败过一次就不再尝试，避免反复注册。 */
+    private var layerDisabled = false
 
     /** 浮层句柄（append 模式）。 */
     private var appendHandle: AutoCloseable? = null
@@ -132,6 +149,8 @@ class MainPlugin(
     }
 
     override fun stop() {
+        ReplaceBridge.reinstall = null
+        ReplaceBridge.close = null
         runCatching { replaceHandle?.close() }
         runCatching { appendHandle?.close() }
         runCatching { topLevelHandle?.close() }
@@ -215,18 +234,30 @@ class MainPlugin(
      * - Win10 / 替换失效：关掉替换句柄，宿主自绘，插件界面照常
      */
     private fun mount() {
+        // 层级 A（侧栏、顶部按钮）挂在全局层，与内容区接管互不影响，先装它们
+        installTopLevelSidebar()
+        materialAvailable = io.github.univers629.spwtagworkbench.core.Host.windowStyle != "None"
+        // 有材质时首选接管整个内容区（Salt Layer）：插件界面与宿主内容同层，
+        // 宿主渲染任何页面都要经过这一层，接管不会随宿主重组丢失。
+        if (materialAvailable && tryInstallLayer()) {
+            ReplaceBridge.reinstall = ::reinstallReplace
+            ReplaceBridge.close = ::closeReplace
+            startReplaceWatchdog()
+            return
+        }
+        // 回退：浮层钩子把插件界面叠在宿主之上，再替换 AppNavigation 换取隐身
         if (!installAppend()) {
             Diag.log("mount: FATAL — afterComposable 失败，插件界面无法挂载")
             return
         }
-        // 侧栏优先挂顶层（层级 A，盖住宿主底栏）；失败自动退回层级 B
-        installTopLevelSidebar()
-        // 只在宿主有窗口材质时接管内容区。
         // windowStyle=None（Win10）时替换没有收益，却会让宿主自己的页面（设置/模组管理）
         // 在"替换 → 看门狗关闭 → 恢复自绘"的一轮里跑到坏掉的组合树上，界面卡在加载态。
-        val materialAvailable = io.github.univers629.spwtagworkbench.core.Host.windowStyle != "None"
         if (materialAvailable) {
-            if (tryInstallReplace()) startReplaceWatchdog()
+            if (tryInstallReplace()) {
+                ReplaceBridge.reinstall = ::reinstallReplace
+                ReplaceBridge.close = ::closeReplace
+                startReplaceWatchdog()
+            }
         } else {
             Diag.log("mount: windowStyle=None -> 跳过 replace，宿主自绘（不影响宿主页面）")
         }
@@ -333,9 +364,60 @@ class MainPlugin(
             false
         }
 
+    /**
+     * 接管整个内容区（Salt Layer）：插件界面与宿主内容同层。
+     *
+     * 与 [tryInstallReplace] 的区别：替换的是宿主渲染**任何**页面都要经过的容器，
+     * 宿主重新组合页面时不会丢弃它，因此接管信号不会在启动约 2 秒后丢失，
+     * 透明页面与窗口材质的前提也就始终成立。
+     *
+     * 拿不到转发方法就不接管：这一层同时是宿主唯一的内容输出口，转发失败等于内容区空白。
+     */
+    private fun tryInstallLayer(): Boolean {
+        if (layerDisabled) return false
+        val site =
+            HostPointResolver.resolveLayer() ?: run {
+                Diag.log("mount: Salt Layer 点位不可用")
+                return false
+            }
+        val forwarder =
+            LayerForwarder.resolve(site) ?: run {
+                Diag.log("mount: Salt Layer 转发方法不可用 ${site.ownerInternal}.${site.methodName}")
+                return false
+            }
+        return try {
+            ShellState.replaceAlive = false
+            ShellState.replaceInvocations = 0
+            replaceHandle =
+                WorkshopApi.hookRegistrar.replaceComposable(
+                    site.ownerInternal.replace('/', '.'),
+                    site.methodName,
+                    site.inClass,
+                    HostPointResolver.LAYER_PARAMETER_TYPES,
+                    0,
+                    object : ComposableHook() {
+                        @Composable
+                        override fun Content(call: UiHookCall) {
+                            LayerHost(call, forwarder)
+                        }
+                    },
+                )
+            replaceMode = ReplaceMode.LAYER
+            Diag.log("mount: Salt Layer 已接管（插件界面与宿主内容同层）")
+            true
+        } catch (e: Throwable) {
+            Diag.log("mount: Salt Layer 注册失败 ${e.javaClass.name}: ${e.message}")
+            replaceHandle = null
+            replaceMode = ReplaceMode.NONE
+            false
+        }
+    }
+
     /** 材质增强：宿主内容透传。异常必须进日志，不能被吞掉。 */
     private fun tryInstallReplace(): Boolean =
         try {
+            ShellState.replaceAlive = false
+            ShellState.replaceInvocations = 0
             replaceHandle =
                 WorkshopApi.hookRegistrar.replaceComposable(
                     className = NAV_CLASS,
@@ -345,6 +427,7 @@ class MainPlugin(
                 ) {
                     HostPassthrough()
                 }
+            replaceMode = ReplaceMode.NAV
             Diag.log("mount: replaceComposable registered (host passthrough)")
             true
         } catch (e: Throwable) {
@@ -352,6 +435,27 @@ class MainPlugin(
             replaceHandle = null
             false
         }
+
+    /**
+     * 重装替换体：界面侧在「宽视图打开、但宿主内容未被接管」时调用。
+     *
+     * 只在有窗口材质时成立 —— 没材质时页面本身就是实色，不需要隐藏宿主内容。
+     * 按当前接管方式重装：整层容器就重装容器，回退路线就重装 AppNavigation。
+     */
+    private fun reinstallReplace(): Boolean {
+        if (!materialAvailable) return false
+        runCatching { replaceHandle?.close() }
+        replaceHandle = null
+        ShellState.replaceInvocations = 0
+        return if (replaceMode == ReplaceMode.LAYER) tryInstallLayer() else tryInstallReplace()
+    }
+
+    /** 只关闭替换句柄：宿主进过组合但没走完时用，避免宿主内容区留下空白。 */
+    private fun closeReplace() {
+        runCatching { replaceHandle?.close() }
+        replaceHandle = null
+        Settings.forceOpaque = true
+    }
 
     /**
      * 看门狗：确认透传体被组合过；失败时重试注册，成功后恢复材质。
@@ -399,7 +503,7 @@ class MainPlugin(
                         Thread.sleep(REPLACE_RETRY_DELAY_MS)
                         ShellState.replaceInvocations = 0
                         ShellState.replaceError = null
-                        tryInstallReplace()
+                        if (replaceMode == ReplaceMode.LAYER) tryInstallLayer() else tryInstallReplace()
                     }
                 }
                 if (ShellState.replaceAlive) {
@@ -415,9 +519,25 @@ class MainPlugin(
                     runCatching { replaceHandle?.close() }
                     replaceHandle = null
                     Settings.forceOpaque = true
+                    fallbackFromLayer()
                 }
             }
         }, "spw-replace-watchdog").apply { isDaemon = true }.start()
+    }
+
+    /**
+     * Salt Layer 路线失败后的退路：退回浮层钩子 + 替换 `AppNavigation`。
+     *
+     * 只处理「注册过、但宿主从未组合成功」的情况：容器转发一旦出错，宿主内容区会空白，
+     * 此时必须换一条不依赖转发的方式把插件界面装回去。
+     */
+    private fun fallbackFromLayer() {
+        if (replaceMode != ReplaceMode.LAYER) return
+        layerDisabled = true
+        replaceMode = ReplaceMode.NONE
+        Diag.log("mount: Salt Layer 路线失败，回退到浮层 + AppNavigation 替换")
+        if (appendHandle == null && !installAppend()) return
+        if (materialAvailable && tryInstallReplace()) startReplaceWatchdog()
     }
 
     // ── 宿主跳页时收起宽视图，避免盖住宿主自己的页面 ───────────────────────────

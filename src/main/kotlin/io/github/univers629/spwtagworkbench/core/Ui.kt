@@ -336,6 +336,31 @@ fun saltPalette(
     return if (windowStyle.startsWith("WindowsMica")) lightMica else lightAcrylic
 }
 
+/**
+ * 宿主标题栏的安全高度。
+ *
+ * 层级 A（顶层侧栏）与内容区容器（Salt Layer）都从窗口 y=0 开始铺，最上面这一段是
+ * 宿主自绘的标题栏（窗口按钮 + 拖动区）：底色可以铺满，内容必须从这里之下开始，
+ * 否则会被窗口按钮压住。
+ */
+val TitlebarSafeTop = 44.dp
+
+/**
+ * Salt Layer 路径的标题栏让位。
+ *
+ * 内容区容器与宿主内容同层、从窗口 y=0 开始铺，宿主标题栏压在上面；但标题栏本身比
+ * [TitlebarSafeTop] 假设的 44.dp 矮（实测约 40px），沿用会在标题栏下方多出一段空白，因此单独收窄。
+ */
+val LayerTitlebarInset = 32.dp
+
+/**
+ * 宽视图里滚动内容末尾需要额外留出的底部高度。
+ *
+ * 宿主浮动迷你播放条是悬浮在内容之上的：内容可以铺到窗口底边，但滚到底时最后一条
+ * 不能压在胶囊下面。页面把本值加到自己滚动容器的末尾即可（0.dp 表示不需要）。
+ */
+val LocalBottomScrollInset = staticCompositionLocalOf { 0.dp }
+
 // ── 字号阶梯 ─────────────────────────────────────────────────────────────────
 
 /**

@@ -49,6 +49,7 @@ import io.github.univers629.spwtagworkbench.core.LocalPalette
 import io.github.univers629.spwtagworkbench.core.Salt
 import io.github.univers629.spwtagworkbench.core.Settings
 import io.github.univers629.spwtagworkbench.core.T
+import io.github.univers629.spwtagworkbench.core.TitlebarSafeTop
 import io.github.univers629.spwtagworkbench.core.Txt
 import io.github.univers629.spwtagworkbench.core.fmtTime
 import io.github.univers629.spwtagworkbench.core.i18n.L10n
@@ -110,14 +111,6 @@ object SidebarLayerState {
 
 private val PanelWidth = 340.dp
 private val PanelShape = RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp)
-
-/**
- * 层级 A（顶层）的标题栏安全高度（guide §9.16）。
- *
- * 宿主自绘标题栏实测约 44dp：右上角是窗口按钮区，左侧是功能按钮与拖动区。
- * 面板内容从这里之下开始，标题行不再被窗口按钮遮挡；面板背景仍从 0 铺满。
- */
-private val TITLEBAR_SAFE_TOP = 44.dp
 
 /**
  * 顶层（层级 A）渲染入口。
@@ -266,7 +259,7 @@ private fun SidebarPanel(
             // **顶部安全区（guide §9.16）**：层级 A 从窗口 y=0 开始铺，最上面
             // 44dp 是宿主标题栏（窗口按钮 + 拖动区）。底色照常铺满，
             // 内容从安全区之下开始，这一段不参与点击，指针留给窗口拖动。
-            Spacer(Modifier.height(TITLEBAR_SAFE_TOP))
+            Spacer(Modifier.height(TitlebarSafeTop))
 
             Column(
                 modifier =
@@ -355,7 +348,7 @@ private fun SidebarPanel(
             modifier =
                 Modifier
                     .align(Alignment.TopEnd)
-                    .padding(top = TITLEBAR_SAFE_TOP + 16.dp, end = 22.dp)
+                    .padding(top = TitlebarSafeTop + 16.dp, end = 22.dp)
                     .size(26.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(palette.cardRaised.copy(alpha = 0.92f))
