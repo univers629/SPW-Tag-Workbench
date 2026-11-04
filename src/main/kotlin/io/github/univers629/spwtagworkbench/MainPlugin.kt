@@ -5,13 +5,10 @@
 
 package io.github.univers629.spwtagworkbench
 
-import androidx.compose.runtime.Composable
 import com.xuncorp.spw.workshop.api.PluginContext
 import com.xuncorp.spw.workshop.api.PluginPermission
 import com.xuncorp.spw.workshop.api.SpwPlugin
 import com.xuncorp.spw.workshop.api.WorkshopApi
-import com.xuncorp.spw.workshop.api.hook.ComposableHook
-import com.xuncorp.spw.workshop.api.hook.UiHookCall
 import io.github.univers629.spwtagworkbench.backend.host.HostHookPoints
 import io.github.univers629.spwtagworkbench.backend.host.HostPointResolver
 import io.github.univers629.spwtagworkbench.backend.host.HostVersion
@@ -27,8 +24,6 @@ import io.github.univers629.spwtagworkbench.router.ShellState
 import io.github.univers629.spwtagworkbench.router.SpacePage
 import io.github.univers629.spwtagworkbench.router.SpaceRouter
 import io.github.univers629.spwtagworkbench.ui.HostPassthrough
-import io.github.univers629.spwtagworkbench.ui.LayerForwarder
-import io.github.univers629.spwtagworkbench.ui.LayerHost
 import io.github.univers629.spwtagworkbench.ui.PluginOverlay
 import io.github.univers629.spwtagworkbench.ui.titlebar.TitlebarEntry
 import io.github.univers629.spwtagworkbench.ui.titlebar.TitlebarHost
@@ -42,7 +37,7 @@ import java.util.concurrent.TimeUnit
  * PlayerBottomSheet 之前，所以宽视图与侧栏都会被播放条底栏盖住 ——
  * 它们是「页面的一部分」，不是盖住一切。
  *
- * 注册方式优先用 [WorkshopApi.HookRegistrar.replaceComposable] 接管内容区：
+ * 注册方式用 [WorkshopApi.HookRegistrar.replaceComposable] 接管内容区：
  * 这样可以把宿主内容「测量但不放置」，让窗口的 DWM 材质裸露出来。
  * 替换失败时退回 append 方式，材质与透视一并退回不透明。
  */
@@ -55,13 +50,10 @@ class MainPlugin(
     /** 宿主是否有窗口材质。没材质时页面本来就是实色，不需要接管内容区。 */
     private var materialAvailable = false
 
-    /** 内容区接管方式：整层容器（Salt Layer）优先，退回到替换 `AppNavigation`。 */
-    private enum class ReplaceMode { NONE, LAYER, NAV }
+    /** 内容区接管方式：替换 `AppNavigation`，让宿主内容按需隐身。 */
+    private enum class ReplaceMode { NONE, NAV }
 
     private var replaceMode = ReplaceMode.NONE
-
-    /** Salt Layer 路线失败过一次就不再尝试，避免反复注册。 */
-    private var layerDisabled = false
 
     /** 浮层句柄（append 模式）。 */
     private var appendHandle: AutoCloseable? = null
@@ -232,34 +224,30 @@ class MainPlugin(
      *
      * - Win11：替换体正常 → 宽视图展开时宿主内容隐身 → DWM 材质透出
      * - Win10 / 替换失效：关掉替换句柄，宿主自绘，插件界面照常
+     * - 有其它模组：接管点在 `AppNavigation`，与模组层替换 Salt Layer 的点位不重叠
      */
     private fun mount() {
         // 层级 A（侧栏、顶部按钮）挂在全局层，与内容区接管互不影响，先装它们
         installTopLevelSidebar()
         materialAvailable = io.github.univers629.spwtagworkbench.core.Host.windowStyle != "None"
-        // 有材质时首选接管整个内容区（Salt Layer）：插件界面与宿主内容同层，
-        // 宿主渲染任何页面都要经过这一层，接管不会随宿主重组丢失。
-        if (materialAvailable && tryInstallLayer()) {
-            ReplaceBridge.reinstall = ::reinstallReplace
-            ReplaceBridge.close = ::closeReplace
-            startReplaceWatchdog()
-            return
-        }
-        // 回退：浮层钩子把插件界面叠在宿主之上，再替换 AppNavigation 换取隐身
+        // 界面先挂到浮层钩子上：替换体只是「材质加强」，不该成为界面存在的前提。
+        // 同一点位被别的模组替换时（宿主按优先级裁定，优先级较低的一方界面整块消失），这一层仍然在。
         if (!installAppend()) {
             Diag.log("mount: FATAL — afterComposable 失败，插件界面无法挂载")
             return
         }
         // windowStyle=None（Win10）时替换没有收益，却会让宿主自己的页面（设置/模组管理）
         // 在"替换 → 看门狗关闭 → 恢复自绘"的一轮里跑到坏掉的组合树上，界面卡在加载态。
-        if (materialAvailable) {
-            if (tryInstallReplace()) {
-                ReplaceBridge.reinstall = ::reinstallReplace
-                ReplaceBridge.close = ::closeReplace
-                startReplaceWatchdog()
-            }
-        } else {
+        if (!materialAvailable) {
             Diag.log("mount: windowStyle=None -> 跳过 replace，宿主自绘（不影响宿主页面）")
+            return
+        }
+        // 有材质：替换 `AppNavigation` 换取宿主内容隐身。接管点是页面区入口，
+        // 与模组层（Salt Layer）的接管点不重叠，因此不会和其它模组互斥。
+        if (tryInstallReplace()) {
+            ReplaceBridge.reinstall = ::reinstallReplace
+            ReplaceBridge.close = ::closeReplace
+            startReplaceWatchdog()
         }
     }
 
@@ -364,55 +352,6 @@ class MainPlugin(
             false
         }
 
-    /**
-     * 接管整个内容区（Salt Layer）：插件界面与宿主内容同层。
-     *
-     * 与 [tryInstallReplace] 的区别：替换的是宿主渲染**任何**页面都要经过的容器，
-     * 宿主重新组合页面时不会丢弃它，因此接管信号不会在启动约 2 秒后丢失，
-     * 透明页面与窗口材质的前提也就始终成立。
-     *
-     * 拿不到转发方法就不接管：这一层同时是宿主唯一的内容输出口，转发失败等于内容区空白。
-     */
-    private fun tryInstallLayer(): Boolean {
-        if (layerDisabled) return false
-        val site =
-            HostPointResolver.resolveLayer() ?: run {
-                Diag.log("mount: Salt Layer 点位不可用")
-                return false
-            }
-        val forwarder =
-            LayerForwarder.resolve(site) ?: run {
-                Diag.log("mount: Salt Layer 转发方法不可用 ${site.ownerInternal}.${site.methodName}")
-                return false
-            }
-        return try {
-            ShellState.replaceAlive = false
-            ShellState.replaceInvocations = 0
-            replaceHandle =
-                WorkshopApi.hookRegistrar.replaceComposable(
-                    site.ownerInternal.replace('/', '.'),
-                    site.methodName,
-                    site.inClass,
-                    HostPointResolver.LAYER_PARAMETER_TYPES,
-                    0,
-                    object : ComposableHook() {
-                        @Composable
-                        override fun Content(call: UiHookCall) {
-                            LayerHost(call, forwarder)
-                        }
-                    },
-                )
-            replaceMode = ReplaceMode.LAYER
-            Diag.log("mount: Salt Layer 已接管（插件界面与宿主内容同层）")
-            true
-        } catch (e: Throwable) {
-            Diag.log("mount: Salt Layer 注册失败 ${e.javaClass.name}: ${e.message}")
-            replaceHandle = null
-            replaceMode = ReplaceMode.NONE
-            false
-        }
-    }
-
     /** 材质增强：宿主内容透传。异常必须进日志，不能被吞掉。 */
     private fun tryInstallReplace(): Boolean =
         try {
@@ -440,14 +379,14 @@ class MainPlugin(
      * 重装替换体：界面侧在「宽视图打开、但宿主内容未被接管」时调用。
      *
      * 只在有窗口材质时成立 —— 没材质时页面本身就是实色，不需要隐藏宿主内容。
-     * 按当前接管方式重装：整层容器就重装容器，回退路线就重装 AppNavigation。
+     * 句柄失效就重装，宿主内容便会重新按需隐身。
      */
     private fun reinstallReplace(): Boolean {
         if (!materialAvailable) return false
         runCatching { replaceHandle?.close() }
         replaceHandle = null
         ShellState.replaceInvocations = 0
-        return if (replaceMode == ReplaceMode.LAYER) tryInstallLayer() else tryInstallReplace()
+        return tryInstallReplace()
     }
 
     /** 只关闭替换句柄：宿主进过组合但没走完时用，避免宿主内容区留下空白。 */
@@ -455,6 +394,28 @@ class MainPlugin(
         runCatching { replaceHandle?.close() }
         replaceHandle = null
         Settings.forceOpaque = true
+    }
+
+    /** 等存活标记落地；返回等结束时是否已存活。 */
+    private fun awaitReplaceAlive(timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (ShellState.replaceAlive) return true
+            Thread.sleep(250)
+        }
+        return ShellState.replaceAlive
+    }
+
+    /**
+     * 重装替换体：插件状态还没到 STARTED 时宿主会拒绝注册，
+     * 这类失败隔一拍再试即可，不必占用看门狗的轮次。
+     */
+    private fun installReplaceWithRetry(): Boolean {
+        repeat(REPLACE_INSTALL_TRIES) { index ->
+            if (tryInstallReplace()) return true
+            if (index < REPLACE_INSTALL_TRIES - 1) Thread.sleep(REPLACE_INSTALL_RETRY_MS)
+        }
+        return false
     }
 
     /**
@@ -467,44 +428,44 @@ class MainPlugin(
      * | 情况 | 判据 | 处理 |
      * | --- | --- | --- |
      * | 正常 | 存活信号已置位 | 记日志；若之前因失败置过 `forceOpaque`，清回去 |
-     * | 组合失败（会白屏） | 进入过组合但没有存活信号 | 关掉替换避免白屏，隔一会重装钩子再试 |
-     * | 宿主尚未调用 | 一次都没进入组合 | 继续等；整轮都没动静就重装钩子再试 |
+     * | 组合失败（会白屏） | 进入过组合但始终没有存活信号 | 先宽限一拍复查，仍没有才关替换并重装 |
+     * | 宿主尚未调用 | 一次都没进入组合 | 只等、不关句柄：关掉会让宿主之后的组合落空 |
      *
-     * 总预算约 [REPLACE_MAX_ATTEMPTS] ×（[REPLACE_WAIT_MS] + [REPLACE_RETRY_DELAY_MS]），
-     * 仍然失败才彻底放弃并保持不透明。
+     * 观察总时长是 [REPLACE_BUDGET_MS]；窗口内没有进入组合就按实色呈现，句柄保留，
+     * 界面照常可开，宿主下次组合页面时材质自己回来。
      */
     private fun startReplaceWatchdog() {
         Thread({
             runCatching {
-                var attempt = 0
-                while (attempt < REPLACE_MAX_ATTEMPTS && !ShellState.replaceAlive) {
-                    attempt++
-                    val deadline = System.currentTimeMillis() + REPLACE_WAIT_MS
-                    while (System.currentTimeMillis() < deadline && !ShellState.replaceAlive) {
-                        Thread.sleep(250)
-                    }
+                val deadline = System.currentTimeMillis() + REPLACE_BUDGET_MS
+                var round = 0
+                while (System.currentTimeMillis() < deadline && !ShellState.replaceAlive) {
+                    round++
+                    awaitReplaceAlive(REPLACE_WAIT_MS)
                     if (ShellState.replaceAlive) break
+                    if (ShellState.replaceInvocations == 0) {
+                        // 宿主还没调用替换体。句柄仍然有效，关掉它反而会让宿主之后的
+                        // 组合落空（插件启动占着 EDT 约 5 秒，期间不会有页面组合），
+                        // 因此这里只等，由总观察时长兜底。
+                        continue
+                    }
+                    // 宿主刚进入替换体：存活标记要等这一帧组合结束才置位。这里的判断与
+                    // 上面的分支必须基于同一次观察，否则状态在两次读取之间翻转会误判。
+                    awaitReplaceAlive(REPLACE_ALIVE_GRACE_MS)
+                    if (ShellState.replaceAlive) break
+                    // 宽限过后仍没有存活信号：替换体可能白屏，关掉再重装。
                     Diag.log(
-                        "material: replace 第 $attempt 轮未存活 " +
+                        "material: replace 第 $round 轮未存活 " +
                             "invocations=${ShellState.replaceInvocations} err=${ShellState.replaceError ?: "-"}",
                     )
-                    if (ShellState.replaceInvocations > 0) {
-                        // 进入过组合却没走完：保留替换会白屏，先关掉
-                        runCatching { replaceHandle?.close() }
-                        replaceHandle = null
-                        forceOpaqueByReplace = true
-                        Settings.forceOpaque = true
-                    } else {
-                        // 宿主没调用过：可能注册时宿主的这一帧已经过去了，重装一次钩子
-                        runCatching { replaceHandle?.close() }
-                        replaceHandle = null
-                    }
-                    if (attempt < REPLACE_MAX_ATTEMPTS) {
-                        Thread.sleep(REPLACE_RETRY_DELAY_MS)
-                        ShellState.replaceInvocations = 0
-                        ShellState.replaceError = null
-                        if (replaceMode == ReplaceMode.LAYER) tryInstallLayer() else tryInstallReplace()
-                    }
+                    runCatching { replaceHandle?.close() }
+                    replaceHandle = null
+                    forceOpaqueByReplace = true
+                    Settings.forceOpaque = true
+                    Thread.sleep(REPLACE_RETRY_DELAY_MS)
+                    ShellState.replaceInvocations = 0
+                    ShellState.replaceError = null
+                    installReplaceWithRetry()
                 }
                 if (ShellState.replaceAlive) {
                     Diag.log("material: replace alive ✓ (宿主内容透传中)")
@@ -515,29 +476,18 @@ class MainPlugin(
                         Diag.log("material: 恢复材质（forceOpaque=false）")
                     }
                 } else {
-                    Diag.log("material: replace 最终失败 -> 关闭替换，宿主自绘（界面保持不透明）")
-                    runCatching { replaceHandle?.close() }
-                    replaceHandle = null
-                    Settings.forceOpaque = true
-                    fallbackFromLayer()
+                    // 观察窗口内没等到组合：界面按实色呈现，照常可开可用。
+                    // 句柄保留：宿主之后任何一次组合页面都会重新接管，材质随之恢复。
+                    Diag.log(
+                        "material: replace ${REPLACE_BUDGET_MS}ms 内未被组合 -> 本次实色呈现" +
+                            "（句柄保留，宿主下次组合仍会接管）",
+                    )
+                    // 兜底：界面挂在浮层钩子上，替换失败只丢材质。浮层钩子在启动时
+                    // 未装上时这里补一次，避免点开没有界面。
+                    if (appendHandle == null) installAppend()
                 }
             }
         }, "spw-replace-watchdog").apply { isDaemon = true }.start()
-    }
-
-    /**
-     * Salt Layer 路线失败后的退路：退回浮层钩子 + 替换 `AppNavigation`。
-     *
-     * 只处理「注册过、但宿主从未组合成功」的情况：容器转发一旦出错，宿主内容区会空白，
-     * 此时必须换一条不依赖转发的方式把插件界面装回去。
-     */
-    private fun fallbackFromLayer() {
-        if (replaceMode != ReplaceMode.LAYER) return
-        layerDisabled = true
-        replaceMode = ReplaceMode.NONE
-        Diag.log("mount: Salt Layer 路线失败，回退到浮层 + AppNavigation 替换")
-        if (appendHandle == null && !installAppend()) return
-        if (materialAvailable && tryInstallReplace()) startReplaceWatchdog()
     }
 
     // ── 宿主跳页时收起宽视图，避免盖住宿主自己的页面 ───────────────────────────
@@ -600,14 +550,22 @@ class MainPlugin(
                         ?: HostPointResolver.resolveNavCaller().orEmpty().also { navCallerCache = it }
                 }
 
-        /** 每轮等宿主调用替换体的时长。留足首帧时间，避免误判。 */
-        private const val REPLACE_WAIT_MS = 3_000L
+        /** 每轮观察宿主是否调用替换体的间隔。 */
+        private const val REPLACE_WAIT_MS = 1_000L
 
-        /** 失败后重装钩子再试的间隔。 */
-        private const val REPLACE_RETRY_DELAY_MS = 3_000L
+        /** 组合进过替换体、存活标记还没落地时的宽限复查时长。 */
+        private const val REPLACE_ALIVE_GRACE_MS = 1_500L
 
-        /** 最多重试几轮；总预算约 24 秒。 */
-        private const val REPLACE_MAX_ATTEMPTS = 4
+        /** 等宿主组合替换体的总观察时长：插件启动约用掉 5 秒，再留几次页面组合。 */
+        private const val REPLACE_BUDGET_MS = 15_000L
+
+        /** 组合进过替换体但没有存活信号时，关掉句柄后隔多久重装。 */
+        private const val REPLACE_RETRY_DELAY_MS = 400L
+
+        /** 插件还没到 STARTED 时宿主会拒绝注册钩子，隔一小段重装的次数与间隔。 */
+        private const val REPLACE_INSTALL_TRIES = 3
+
+        private const val REPLACE_INSTALL_RETRY_MS = 300L
 
         /**
          * 顶部按钮的结构发现预算。
