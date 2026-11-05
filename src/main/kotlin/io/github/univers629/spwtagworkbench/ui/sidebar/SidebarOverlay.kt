@@ -29,8 +29,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,6 +54,7 @@ import io.github.univers629.spwtagworkbench.core.T
 import io.github.univers629.spwtagworkbench.core.TitlebarSafeTop
 import io.github.univers629.spwtagworkbench.core.Txt
 import io.github.univers629.spwtagworkbench.core.fmtTime
+import io.github.univers629.spwtagworkbench.core.fmtTimeSeconds
 import io.github.univers629.spwtagworkbench.core.i18n.L10n
 import io.github.univers629.spwtagworkbench.core.sidebarSolid
 import io.github.univers629.spwtagworkbench.data.Drafts
@@ -71,6 +74,7 @@ import io.github.univers629.spwtagworkbench.ui.PanelMs
 import io.github.univers629.spwtagworkbench.ui.icons.IconChevronRight
 import io.github.univers629.spwtagworkbench.ui.rememberHostPalette
 import io.github.univers629.spwtagworkbench.ui.space.CoverThumb
+import io.github.univers629.spwtagworkbench.ui.space.consumeAllPointers
 
 /**
  * 侧栏自身的开合。只控制这一个面板，不控制任何页面显隐。
@@ -177,9 +181,9 @@ private fun SidebarContent() {
             if (!Repo.coverBelongsToFocused() && meta.path.isNotBlank()) Repo.loadCovers(meta)
         }
     }
-    // 宽视图展开过程中侧栏本体淡出，不跟着缩放
-    val squeezed = 1f - ShellState.progress.coerceIn(0f, 1f)
-
+    // 宽视图展开过程中侧栏本体淡出，不跟着缩放。
+    // **进度延迟到图形层里读**：展开 / 收起动画逐帧写 `ShellState.progress`，
+    // 在组合阶段读它等于每一帧都重组整个侧栏。
     Box(Modifier.fillMaxSize()) {
         AnimatedVisibility(
             visible = open,
@@ -205,7 +209,7 @@ private fun SidebarContent() {
                     Modifier
                         .width(PanelWidth)
                         .fillMaxHeight()
-                        .graphicsLayer { alpha = squeezed },
+                        .graphicsLayer { alpha = 1f - ShellState.progress.coerceIn(0f, 1f) },
             )
         }
 
@@ -251,6 +255,9 @@ private fun SidebarPanel(
     Box(
         modifier =
             modifier
+                // 面板铺到底，空白处也要吃掉指针：否则点在面板空白区会
+                // 穿透到下面的宿主界面上（详 [consumeAllPointers]）。
+                .consumeAllPointers()
                 .clip(PanelShape)
                 .background(palette.cardOverlay)
                 .border(0.5.dp, palette.border, PanelShape),
@@ -438,16 +445,30 @@ private fun AnchorCard(meta: TrackMeta) {
                         color = if (Repo.playing) palette.accent else palette.textTertiary,
                         maxLines = 1,
                     )
-                    Txt(
-                        text = "${fmtTime(Repo.positionMs)} / ${fmtTime(meta.durationMs)}",
-                        size = T.caption,
-                        color = palette.textTertiary,
-                        maxLines = 1,
-                    )
+                    PositionText(durationMs = meta.durationMs)
                 }
             }
         }
     }
+}
+
+/**
+ * 播放位置 / 总时长。
+ *
+ * **只在显示的秒数变化时重组**：`Repo.positionMs` 每 16ms 写一次，
+ * 直接在锚点卡片里读它，播放时整张卡（封面 + 标题 + 专辑 + 全部标签行）
+ * 每秒要被重组几十次。用 `derivedStateOf` 把依赖收窄到「秒」这一格，
+ * 一秒才通知一次；`fmtTime` 也从秒直接拼，不再每帧走一次 String.format。
+ */
+@Composable
+private fun PositionText(durationMs: Long) {
+    val seconds by remember { derivedStateOf { Repo.positionMs / 1000L } }
+    Txt(
+        text = "${fmtTimeSeconds(seconds)} / ${fmtTime(durationMs)}",
+        size = T.caption,
+        color = Salt.textTertiary,
+        maxLines = 1,
+    )
 }
 
 /** 与主视图元数据区一致的一行：左标签（86dp）+ 右输入框。 */

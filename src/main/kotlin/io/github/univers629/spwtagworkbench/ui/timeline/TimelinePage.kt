@@ -30,8 +30,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,6 +43,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -52,9 +55,11 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
@@ -70,7 +75,9 @@ import io.github.univers629.spwtagworkbench.core.i18n.L10n
 import io.github.univers629.spwtagworkbench.data.LyricLine
 import io.github.univers629.spwtagworkbench.data.Repo
 import io.github.univers629.spwtagworkbench.data.Status
+import io.github.univers629.spwtagworkbench.router.ShellState
 import io.github.univers629.spwtagworkbench.router.SpacePage
+import io.github.univers629.spwtagworkbench.router.SpaceRouter
 import io.github.univers629.spwtagworkbench.ui.space.DetailScaffold
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -89,12 +96,35 @@ import kotlinx.coroutines.withContext
 @Composable
 fun TimelinePage(interactive: Boolean) {
     val pal = Salt
-    val lines = Repo.timelineLines()
-    var lineIndex by remember { mutableStateOf(0) }
-    var cellIndex by remember { mutableStateOf(0) }
-    var follow by remember { mutableStateOf(true) }
+    // **派生列表按源状态缓存**：`timelineLines()` 每次都新建一份过滤后的 List
+    // （`editedLines.ifEmpty { lines }.filter{}`）。打一次轴整页要重组好几次，
+    // 不缓存就是每次重组重新分配一遍整首歌的行数组。
+    val lines = remember(Repo.editedLines, Repo.lines) { Repo.timelineLines() }
+
+    // 编辑位置（行 / 字 / 是否跟随播放）**不能只放页面里**：
+    // 专题页一离开组合，这里的 remember 就跟着销毁，再进来会回到第 0 行。
+    // 按曲目 path 记在页面外的 [TimelineEditMemory] 里，进页恢复、离开写回。
+    val path = Repo.focused().path
+    val spot = remember(path) { TimelineEditMemory.get(path) }
+    var lineIndex by remember(path) { mutableStateOf(spot?.lineIndex ?: 0) }
+    var cellIndex by remember(path) { mutableStateOf(spot?.cellIndex ?: 0) }
+    var follow by remember(path) { mutableStateOf(spot?.follow ?: true) }
+
+    // 离开（切页 / 换歌）时写回。onDispose 里的闭包读的是**当时的**状态值，
+    // 而 remember(path) 换了 key 之后旧闭包仍指向旧歌的状态对象，两边不会串。
+    DisposableEffect(path) {
+        onDispose { TimelineEditMemory.put(path, TimelineEditMemory.Spot(lineIndex, cellIndex, follow)) }
+    }
+
     val listState = rememberLazyListState()
     val focus = remember { FocusRequester() }
+    // 快捷键是否可用：焦点落在本页（根或子控件）才消费按键 ——
+    // 焦点跑到宿主界面时继续吃键，会在宿主里误触打轴动作。
+    var pageFocused by remember { mutableStateOf(true) }
+    // 光标是否在某个输入框里。输入框有焦点时页面根仍有 `hasFocus`，
+    // 光看焦点状态分不出来，必须显式记一笔：否则空格 / 回车 / Tab / Delete
+    // 会在预览阶段被页面抢走，时间戳打不进去。
+    var editingText by remember { mutableStateOf(false) }
     val synced = Repo.hostSynced
 
     val line = lines.getOrNull(lineIndex)
@@ -106,6 +136,19 @@ fun TimelinePage(interactive: Boolean) {
                 l.text.filterNot { it.isWhitespace() }.map { it.toString() }
             }
         } ?: emptyList()
+    }
+
+    // 恢复的位置可能已经超出当前歌词（歌词换成了更短的一版 / 记忆里是旧稿）：夹回有效范围
+    LaunchedEffect(path, lines.size) {
+        if (lines.isNotEmpty() && lineIndex > lines.lastIndex) {
+            lineIndex = lines.lastIndex
+            cellIndex = 0
+        }
+        // 恢复的光标要出现在可视区，否则记录的第 40 行仍在列表视口之外。
+        // 跟随播放时不抢滚动：那条由下面的跟随逻辑负责（它会动画到当前行）。
+        if ((!follow || !synced) && lineIndex in lines.indices) {
+            runCatching { listState.scrollToItem(lineIndex) }
+        }
     }
 
     LaunchedEffect(Repo.currentLine, follow, synced) {
@@ -121,6 +164,19 @@ fun TimelinePage(interactive: Boolean) {
     }
 
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+
+    // **输入结束后把焦点还给页面根**。
+    //
+    // 页面快捷键只在页面持焦时生效（见下方 onPreviewKeyEvent）；输入框失焦后
+    // 焦点可能落在没有焦点目标的位置，快捷键就再也收不到键了。
+    //
+    // 迟一拍再还：从 A 输入框点到 B 输入框时，B 的焦点请求先落地、
+    // editingText 又变回 true，于是不会把刚点中的 B 抢回页面根。
+    LaunchedEffect(editingText) {
+        if (editingText) return@LaunchedEffect
+        kotlinx.coroutines.delay(FOCUS_RETURN_DELAY_MS)
+        if (!editingText) runCatching { focus.requestFocus() }
+    }
 
     // **播放位置推进循环**。
     //
@@ -139,14 +195,25 @@ fun TimelinePage(interactive: Boolean) {
     // ③ 现在改成**固定节奏的 `delay`**：只推进状态，不主动请求渲染帧；
     //    Compose 发现状态变了才安排一次重绘。播放位置变化是低频数据（每 16ms 一次
     //    已经足够），不需要跟渲染帧硬绑定。
-    LaunchedEffect(Repo.playing) {
+    //
+    // ④ **只有本页真的在前台时才按 16ms 推进**：窗口失焦（切到别的应用）、
+    //    浮层收起、或当前页不是打轴页时，推进位置没有使用者，仍在写状态、
+    //    驱动重绘。这时降到低频轮询，等前台恢复再回到 60Hz。
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
+    val foreground = windowFocused && ShellState.open && SpaceRouter.page == SpacePage.Timeline
+    LaunchedEffect(Repo.playing, foreground) {
         io.github.univers629.spwtagworkbench.core.FrameStats
             .reset()
-        // **进场预热**：进页面后的前 [ENTRY_ANIM_MS] 毫秒内，不论播放状态如何
+        // **进场预热**：回到前台的 [ENTRY_ANIM_MS] 毫秒内，不论播放状态如何
         // 都按 16ms 推进一次。否则进页瞬间 `playing` 还没同步过来，循环落到
-        // 120ms 慢速分支，画面就是 8fps，看起来像「卡住没动画」。
+        // 慢速分支，画面就是几帧一秒，看起来像「卡住没动画」。
         val entryStart = System.nanoTime()
         while (true) {
+            if (!foreground) {
+                // 后台：不推进播放头，低频轮询等前台恢复（key 变化会重启本循环）
+                kotlinx.coroutines.delay(BACKGROUND_TICK_MS)
+                continue
+            }
             io.github.univers629.spwtagworkbench.core.FrameStats
                 .frameStart()
             val changed = Repo.publishPlayhead()
@@ -154,8 +221,8 @@ fun TimelinePage(interactive: Boolean) {
                 .frameEnd("tick")
             val warmingUp =
                 (System.nanoTime() - entryStart) / 1_000_000L < ENTRY_ANIM_MS
-            // 播放中（或进场预热期）16ms 一次；暂停且已稳定则降到 120ms 省电
-            kotlinx.coroutines.delay(if (Repo.playing || changed || warmingUp) 16L else 120L)
+            // 播放中（或进场预热期）16ms 一次；暂停且已稳定则降到 200ms 省电
+            kotlinx.coroutines.delay(if (Repo.playing || changed || warmingUp) 16L else IDLE_TICK_MS)
         }
     }
 
@@ -206,9 +273,16 @@ fun TimelinePage(interactive: Boolean) {
             Modifier
                 .fillMaxSize()
                 .focusRequester(focus)
+                // 焦点离开本页（跑到宿主界面）时暂停快捷键。
+                // onFocusChanged 必须排在 focusable **之前**，否则收不到焦点事件。
+                .onFocusChanged { pageFocused = it.hasFocus }
                 .focusable()
-                .onKeyEvent { event ->
-                    if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
+                // **预览阶段**处理：页面根先于输入框看到按键，但只在「本页持焦且
+                // 没有在输入框里打字」时消费。于是 TextField 内部的
+                // 空格 / 回车 / Tab / Delete 不会被页面抢走，Tab 焦点遍历也仍然有效。
+                .onPreviewKeyEvent { event ->
+                    if (!pageFocused || editingText) return@onPreviewKeyEvent false
+                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                     when (event.key) {
                         Key.Spacebar -> {
                             if (synced) Repo.togglePlay()
@@ -266,6 +340,7 @@ fun TimelinePage(interactive: Boolean) {
                             true
                         }
 
+                        // 未处理的键返回 false：让 Tab 焦点遍历、宿主快捷键继续生效
                         else -> false
                     }
                 },
@@ -289,7 +364,12 @@ fun TimelinePage(interactive: Boolean) {
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(8.dp),
                         ) {
-                            itemsIndexed(lines) { index, item ->
+                            itemsIndexed(
+                                items = lines,
+                                // 身份用「行号 + 文本」：打轴只改时间戳，key 里放 startMs
+                                // 会让每次回车都换一次身份、整行重建；文本变了才该换。
+                                key = { index, item -> "$index-${item.text}" },
+                            ) { index, item ->
                                 LineRow(
                                     line = item,
                                     selected = index == lineIndex,
@@ -428,6 +508,7 @@ fun TimelinePage(interactive: Boolean) {
                             LineTimePanel(
                                 lineIndex = lineIndex,
                                 line = line,
+                                onEditingChanged = { editingText = it },
                             )
                         }
                         Spacer(Modifier.height(8.dp))
@@ -437,6 +518,7 @@ fun TimelinePage(interactive: Boolean) {
                                 cellIndex = cellIndex,
                                 line = line,
                                 units = units,
+                                onEditingChanged = { editingText = it },
                             )
                         }
                         Spacer(Modifier.height(8.dp))
@@ -544,8 +626,10 @@ private fun WordCards(
         Txt(L10n.t("timeline.noSplittable"), size = T.micro, color = pal.textTertiary, maxLines = 1)
         return
     }
-    val starts: List<Long> = if (line.cells.isNotEmpty()) line.cells.map { it.startMs } else emptyList()
-    val ends: List<Long> = if (line.cells.isNotEmpty()) line.cells.map { it.endMs } else emptyList()
+    // 每个字单元的起止时间按行缓存：原来每次重组都 `map{}` 出两份 List，
+    // 播放时卡片区随页面一起重组，等于按播放频率反复分配。
+    val starts: List<Long> = remember(line) { line.cells.map { it.startMs } }
+    val ends: List<Long> = remember(line) { line.cells.map { it.endMs } }
     // 注意：**不要**在这里读 `Repo.positionMs`。播放位置只在各卡片的进度条
     // Canvas 的绘制阶段读取，避免整块卡片因播放而重组。
 
@@ -733,14 +817,17 @@ private fun WaveformStrip(
     //
     // 现在：进页面时把**整条轴**读一次（[WAVEFORM_FULL_BUCKETS] 个峰值柱），
     // 后续每帧只是从这份数组里切片绘制，零 IO。
-    var axis by remember(path) { mutableStateOf(WaveformAxis(FloatArray(0), 0L)) }
-
-    // **波形静态层缓存**：窗口量化后的 viewStart 作为 key，
-    // 位移不足 [WAVE_LAYER_QUANTUM_PX] 像素就复用旧位图，只重画播放头。
-    var waveLayer by remember(path) {
-        mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null)
+    // 整条轴按 path 缓存：来回切页（看频谱 / 看歌词）不再重读 PCM、重算金字塔
+    var axis by remember(path, duration) {
+        mutableStateOf(
+            WaveformAxisCache.get(path, duration) ?: WaveformAxis(FloatArray(0), 0L),
+        )
     }
-    var waveLayerKey by remember(path) { mutableStateOf<WaveLayerKey?>(null) }
+
+    // **波形静态层缓存**：普通对象，**不是 Compose 状态**。
+    // 在绘制阶段写 Compose 状态会「写状态 → 重组 → 再绘制」地循环起来，
+    // 这正是原来每 4px 就把整幅波形位图重建一次的根源。
+    val waveCache = remember(path) { WaveLayerCache() }
 
     // 复用的波形 Path：逐列构建后一次性 drawPath，避免每帧 new Path 与大量 Offset
     val wavePathBuf = remember {
@@ -752,6 +839,11 @@ private fun WaveformStrip(
             "wave: effect path=${path.takeLast(28)} dur=$duration synced=$synced",
         )
         if (path.isBlank() || !synced) return@LaunchedEffect
+        // 命中：这首先前已经解过，直接复用（连金字塔都省了）
+        WaveformAxisCache.get(path, duration)?.let { cached ->
+            axis = cached
+            return@LaunchedEffect
+        }
         val t0 = System.nanoTime()
         val data =
             withContext(Dispatchers.IO) {
@@ -765,7 +857,15 @@ private fun WaveformStrip(
         io.github.univers629.spwtagworkbench.core.Diag.log(
             "wave: 读完整轴 ${data.size} 桶 耗时 ${(System.nanoTime() - t0) / 1_000_000}ms",
         )
-        axis = WaveformAxis(data, duration)
+        // **归一化 + 金字塔是纯 CPU**：8192 桶的归一化与逐层减半放在 Default 上算，
+        // 算完再回主线程落 Compose 状态（withContext 返回即回到组合的调度器）。
+        val t1 = System.nanoTime()
+        val built = withContext(Dispatchers.Default) { WaveformAxis(data, duration) }
+        io.github.univers629.spwtagworkbench.core.Diag.log(
+            "wave: 归一化+金字塔 耗时 ${(System.nanoTime() - t1) / 1_000_000}ms",
+        )
+        WaveformAxisCache.put(path, built)
+        axis = built
     }
 
     // 绘制用的数据：从整轴里按当前窗口取。改为在 Canvas 里按像素列直接采样，
@@ -798,64 +898,115 @@ private fun WaveformStrip(
                     },
         ) {
             // **静态层 + 播放头**：波形等静态内容缓存成 ImageBitmap，
-            // 只有窗口真实位移时才重建；每帧只贴图 + 画一根播放头线。
+            // 只有窗口位移超过一个量化档位时才重建；每帧只贴图 + 画一根播放头线。
             //
             // 借鉴 StrangeUtaGame `timeline_widget` 的 `_static_layer` 设计：
             // 它把波形/标签画到 QPixmap，key（宽高/可见区间/选中态…）不变就
             // 直接 drawPixmap，播放头单独画在最上层。
-            Canvas(Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 6.dp)) {
-                val perfT0 = System.nanoTime()
-                val data = axis.peaks
-                if (data.isEmpty()) return@Canvas
+            //
+            // 用 **drawWithCache** 而不是 Canvas：缓存块里算好位图，onDrawBehind
+            // 只贴图。**绘制 lambda 里绝不写 Compose 状态** —— 写了就会触发重组，
+            // 重组又再绘制，于是每一帧都重建一次整幅位图。
+            Box(
+                modifier =
+                    Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 4.dp, vertical = 6.dp)
+                        .drawWithCache {
+                            val w = size.width.toInt().coerceAtLeast(1)
+                            val h = size.height.toInt().coerceAtLeast(1)
+                            if (axis.peaks.isEmpty()) {
+                                return@drawWithCache onDrawBehind { }
+                            }
 
-                val position = Repo.positionMs
-                val windowMs = WINDOW_MS.coerceAtMost(duration)
-                val entryFrom = position - ENTRY_SHIFT_MS
-                val entryProgress = 1f - entryOffset.value
-                val drawPosition =
-                    entryFrom + ((position - entryFrom) * entryProgress).toLong()
-                val viewStart = drawPosition - windowMs / 2
-                val viewEnd = viewStart + windowMs
-                val w = size.width.toInt().coerceAtLeast(1)
-                val h = size.height.toInt().coerceAtLeast(1)
+                            // 播放位置在这里读：属于绘制阶段的读取，
+                            // 只让这一层重绘，不重启组合。
+                            val position = Repo.positionMs
+                            val windowMs = WINDOW_MS.coerceAtMost(duration)
+                            val entryFrom = position - ENTRY_SHIFT_MS
+                            val entryProgress = 1f - entryOffset.value
+                            val drawPosition =
+                                entryFrom + ((position - entryFrom) * entryProgress).toLong()
+                            val viewStart = drawPosition - windowMs / 2
 
-                // 量化 viewStart，避免每像素位移都重建缓存
-                val quantum = (windowMs / w).coerceAtLeast(1L) * WAVE_LAYER_QUANTUM_PX
-                val quantizedStart = (viewStart / quantum) * quantum
+                            // **量化窗口起点**：粒度约为「窗口宽度的 1/8」，
+                            // 一屏最多重建 ~8 次（原来按 4px 量化，一屏上百次）。
+                            val quantumMs = (windowMs / WAVE_LAYER_QUANTUM_DIV).coerceAtLeast(1L)
+                            val marginMs = quantumMs / 2
+                            val msPerPx = windowMs.toDouble() / w
+                            val marginPx = (marginMs / msPerPx).toInt().coerceAtLeast(1) + 1
+                            // 量化到离 viewStart 最近的档位，残差最多半个量化步
+                            val quantizedStart =
+                                Math.floorDiv(viewStart + marginMs, quantumMs) * quantumMs
 
-                val layerKey = WaveLayerKey(w, h, quantizedStart, windowMs)
-                if (waveLayer == null || waveLayerKey != layerKey) {
-                    waveLayer = renderWaveLayer(axis, layerKey)
-                    waveLayerKey = layerKey
-                }
-                waveLayer?.let { drawImage(it) }
+                            // 位图左右各多画一个 margin：残差完全落在余量里，
+                            // 贴图时按残差平移即可，视觉上仍是连续滚动而不是一格一格跳。
+                            val layerKey =
+                                WaveLayerKey(
+                                    width = w + marginPx * 2,
+                                    height = h,
+                                    viewStart = quantizedStart - marginMs,
+                                    windowMs = windowMs + marginMs * 2,
+                                    durationMs = axis.durationMs,
+                                )
+                            if (waveCache.bitmap == null || waveCache.key != layerKey) {
+                                waveCache.bitmap = renderWaveLayer(axis, layerKey)
+                                waveCache.key = layerKey
+                            }
+                            val layer = waveCache.bitmap
+                            // 贴图偏移：先减掉余量，再按「真实起点 − 量化起点」的残差补偿
+                            val offsetX =
+                                -marginPx - ((viewStart - quantizedStart) / msPerPx).toFloat()
 
-                // 播放头固定在正中（窗口以播放位置为中心）
-                drawLine(
-                    color = pal.text,
-                    start = Offset(size.width / 2f, 0f),
-                    end = Offset(size.width / 2f, size.height),
-                    strokeWidth = 2f,
-                )
-                io.github.univers629.spwtagworkbench.core.FrameStats
-                    .record("wave-draw", System.nanoTime() - perfT0)
-            }
+                            onDrawBehind {
+                                val perfT0 = System.nanoTime()
+                                layer?.let { drawImage(it, topLeft = Offset(offsetX, 0f)) }
+
+                                // 播放头固定在正中（窗口以播放位置为中心）
+                                drawLine(
+                                    color = pal.text,
+                                    start = Offset(size.width / 2f, 0f),
+                                    end = Offset(size.width / 2f, size.height),
+                                    strokeWidth = 2f,
+                                )
+                                io.github.univers629.spwtagworkbench.core.FrameStats
+                                    .record("wave-draw", System.nanoTime() - perfT0)
+                            }
+                        },
+            )
         }
         // 时间文本（当前位置 + 窗口区间）已移除：
         // 宿主的播放条一直在显示播放位置，这里再标一次是重复信息，还白占波形宽度。
     }
 }
 
-/** 波形静态层的缓存键。宽高或可见区间（量化后）变了才需要重建。 */
+/** 波形静态层的缓存键。宽高、整轴身份或可见区间（量化后）变了才需要重建。 */
 private data class WaveLayerKey(
     val width: Int,
     val height: Int,
     val viewStart: Long,
     val windowMs: Long,
+    val durationMs: Long,
 )
 
-/** 窗口位移多少像素才重建静态层。太小等于没缓存，太大视觉上会「跳」。 */
-private const val WAVE_LAYER_QUANTUM_PX = 4
+/**
+ * 波形静态层缓存。
+ *
+ * **刻意不是 Compose 状态**：它只在绘制阶段读写。写成 `mutableStateOf` 的话，
+ * 绘制里写值 → 状态失效 → 重组 → 再绘制，就成了每帧重建整幅位图。
+ */
+private class WaveLayerCache {
+    var key: WaveLayerKey? = null
+    var bitmap: androidx.compose.ui.graphics.ImageBitmap? = null
+}
+
+/**
+ * 窗口起点按「窗口宽度的 1/8」量化。
+ *
+ * 越小越跟手但重建越频繁；1/8 意味着一屏滚动最多重建 8 次，
+ * 少于半档的位移用贴图偏移补偿，视觉上看不出量化。
+ */
+private const val WAVE_LAYER_QUANTUM_DIV = 8
 
 /** 金字塔最小层桶数：再往下减半已无意义（一桶对应太多毫秒）。 */
 private const val PYRAMID_MIN_BUCKETS = 128
@@ -948,6 +1099,15 @@ private const val ENTRY_ANIM_MS = 1_600L
 /** 进场动画的滚入距离（毫秒）：进页时波形从「基准 - 该值」平滑追到基准。 */
 private const val ENTRY_SHIFT_MS = 4_000L
 
+/** 输入框失焦后隔多久把焦点还给页面根（毫秒）。见 [TimelinePage] 的归还逻辑。 */
+private const val FOCUS_RETURN_DELAY_MS = 80L
+
+/** 后台 / 失焦时播放头推进循环的轮询间隔（毫秒）：不推进位置，只等前台恢复。 */
+private const val BACKGROUND_TICK_MS = 400L
+
+/** 播放已暂停且位置稳定时的推进间隔（毫秒）：省电，但仍能跟上手动 seek。 */
+private const val IDLE_TICK_MS = 200L
+
 /**
  * 整条轴的峰值柱数。
  *
@@ -1032,6 +1192,75 @@ private class WaveformAxis(
     }
 }
 
+/**
+ * 整轴波形的按曲目小 LRU（容量 2）。
+ *
+ * 为什么放在页面外：波形轴是**整首歌级**的重算 —— 解一遍 PCM、按最大值归一化、
+ * 再逐级减半建金字塔。页面一离开组合，`remember` 里的轴就没了，
+ * 「切去看频谱再回来」要整条重算一次。最近两首各留一份：
+ * 8192 桶 × 4 字节 ≈ 32KB，加金字塔不到 64KB，比一次重解码便宜得多。
+ */
+private object WaveformAxisCache {
+    private const val CAPACITY = 2
+    private val lock = Any()
+    private val axes =
+        object : LinkedHashMap<String, WaveformAxis>(4, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, WaveformAxis>): Boolean = size > CAPACITY
+        }
+
+    /** 命中才返回；时长对不上（同一路径换了文件）按未命中处理。 */
+    fun get(
+        path: String,
+        durationMs: Long,
+    ): WaveformAxis? =
+        synchronized(lock) {
+            axes[path]?.takeIf { it.durationMs == durationMs }
+        }
+
+    fun put(
+        path: String,
+        axis: WaveformAxis,
+    ) {
+        if (path.isBlank()) return
+        synchronized(lock) { axes[path] = axis }
+    }
+}
+
+/**
+ * 打轴编辑位置的**页面外**记忆：行 / 字 / 是否跟随播放。
+ *
+ * 专题页一退出组合就被卸载，页面里的 `remember` 随之销毁，
+ * 再进来会回到第 0 行 —— 打轴时来回切页听下一句，位置就丢了。
+ * 这里只按曲目路径记一个光标，不碰 [Repo] 的数据模型，也不改路由签名；
+ * 容量 8 首，LRU 淘汰。
+ */
+internal object TimelineEditMemory {
+    /** 一次打轴会话的光标位置。 */
+    data class Spot(
+        val lineIndex: Int,
+        val cellIndex: Int,
+        val follow: Boolean,
+    )
+
+    private const val CAPACITY = 8
+    private val lock = Any()
+    private val spots =
+        object : LinkedHashMap<String, Spot>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Spot>): Boolean = size > CAPACITY
+        }
+
+    fun get(path: String): Spot? = synchronized(lock) { spots[path] }
+
+    fun put(
+        path: String,
+        spot: Spot,
+    ) {
+        // 没有文件（宿主没给 path）时不记：否则所有「没文件的曲目」共用一格
+        if (path.isBlank()) return
+        synchronized(lock) { spots[path] = spot }
+    }
+}
+
 /** 带标题的圆角卡片容器，右栏两块共用。 */
 @Composable
 private fun PanelCard(
@@ -1078,10 +1307,9 @@ private fun KaraokePreview(
         }
         return
     }
-    val starts: List<Long> =
-        if (line.cells.isNotEmpty()) line.cells.map { it.startMs } else emptyList()
-    val ends: List<Long> =
-        if (line.cells.isNotEmpty()) line.cells.map { it.endMs } else emptyList()
+    // 同上：起止时间按行缓存，不每次重组都 map 两份
+    val starts: List<Long> = remember(line) { line.cells.map { it.startMs } }
+    val ends: List<Long> = remember(line) { line.cells.map { it.endMs } }
     val lineEnd = line.endMs.takeIf { it > line.startMs } ?: (line.startMs + ESTIMATED_LINE_MS)
 
     // 用 Canvas 自绘，而不是每个字一个 Txt：
@@ -1251,11 +1479,34 @@ private fun TimeField(
     label: String,
     valueMs: Long,
     stepMs: Long,
+    /**
+     * 输入框得失焦时通知页面：打字期间页面不能抢空格 / 回车 / Tab / Delete；
+     * 失焦后由页面把焦点还给页面根（见 [TimelinePage] 里的归还逻辑）。
+     */
+    onEditingChanged: (Boolean) -> Unit,
     onSet: (Long) -> Unit,
 ) {
     val pal = Salt
+    // 提交后要能把焦点交出去：桌面端回车不会自动离开输入框，
+    // 不主动清焦点的话，「输入中」标记会一直挂着，页面快捷键也就一直不可用。
+    val focusManager = LocalFocusManager.current
     // 输入框持有本地缓冲：用户打字时不回写外部状态。
     var buf by remember(valueMs) { mutableStateOf(fmtAxisTime(valueMs)) }
+    // 本框自己是否处于编辑态。面板会随切行 / 切字整块重建，节点被移除时
+    // 不保证还能收到失焦回调；不复位「输入中」标记的话，页面快捷键会永远失联。
+    // 只复位自己置上的那一次，避免同组另一个框被移除时误清别人的编辑态。
+    var editingHere by remember { mutableStateOf(false) }
+    DisposableEffect(Unit) {
+        onDispose { if (editingHere) onEditingChanged(false) }
+    }
+
+    // 提交并恢复原值：解析不出来就退回外部值。
+    fun commit() {
+        val parsed = parseAxisTime(buf)
+        if (parsed >= 0L) onSet(parsed)
+        buf = fmtAxisTime(if (parsed >= 0L) parsed else valueMs)
+    }
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -1282,14 +1533,18 @@ private fun TimeField(
                     ),
                 singleLine = true,
                 cursorBrush = SolidColor(pal.accent),
+                keyboardActions = KeyboardActions(onDone = {
+                    // 回车提交后清掉本框焦点：失焦回调会把「输入中」标记复位，
+                    // 页面随之把焦点收回页面根（见 TimelinePage 的归还逻辑）。
+                    commit()
+                    focusManager.clearFocus(force = true)
+                }),
                 modifier =
                     Modifier.fillMaxWidth().onFocusChanged { st ->
+                        editingHere = st.isFocused
+                        onEditingChanged(st.isFocused)
                         // 失焦时提交；解析不出来就恢复原值
-                        if (!st.isFocused) {
-                            val parsed = parseAxisTime(buf)
-                            if (parsed >= 0L) onSet(parsed)
-                            buf = fmtAxisTime(if (parsed >= 0L) parsed else valueMs)
-                        }
+                        if (!st.isFocused) commit()
                     },
             )
         }
@@ -1302,6 +1557,7 @@ private fun TimeField(
 private fun LineTimePanel(
     lineIndex: Int,
     line: LyricLine?,
+    onEditingChanged: (Boolean) -> Unit,
 ) {
     val pal = Salt
     if (line == null) {
@@ -1318,11 +1574,13 @@ private fun LineTimePanel(
             label = L10n.t("timeline.lineStartLabel"),
             valueMs = line.startMs,
             stepMs = AXIS_TIME_STEP_MS,
+            onEditingChanged = onEditingChanged,
         ) { Repo.setLineTime(lineIndex, it, line.endMs) }
         TimeField(
             label = L10n.t("timeline.lineEndLabel"),
             valueMs = line.endMs,
             stepMs = AXIS_TIME_STEP_MS,
+            onEditingChanged = onEditingChanged,
         ) { Repo.setLineTime(lineIndex, line.startMs, it) }
     }
 }
@@ -1334,6 +1592,7 @@ private fun CellTimePanel(
     cellIndex: Int,
     line: LyricLine?,
     units: List<String>,
+    onEditingChanged: (Boolean) -> Unit,
 ) {
     val pal = Salt
     val cell = line?.cells?.getOrNull(cellIndex)
@@ -1357,11 +1616,13 @@ private fun CellTimePanel(
             label = L10n.t("timeline.charStart"),
             valueMs = cell.startMs,
             stepMs = AXIS_TIME_STEP_MS,
+            onEditingChanged = onEditingChanged,
         ) { Repo.setCellTime(lineIndex, cellIndex, it, cell.endMs) }
         TimeField(
             label = L10n.t("timeline.charEnd"),
             valueMs = cell.endMs,
             stepMs = AXIS_TIME_STEP_MS,
+            onEditingChanged = onEditingChanged,
         ) { Repo.setCellTime(lineIndex, cellIndex, cell.startMs, it) }
     }
 }

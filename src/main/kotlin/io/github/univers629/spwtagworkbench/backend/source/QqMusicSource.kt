@@ -191,7 +191,9 @@ class QqMusicSource : MusicSource {
                 '\n' -> sb.append("\\n")
                 '\r' -> sb.append("\\r")
                 '\t' -> sb.append("\\t")
-                else -> if (c < ' ') sb.append(String.format("\\u%04x", c.code)) else sb.append(c)
+                // \\u 转义必须是 ASCII 十六进制：默认 Locale 在阿拉伯语等区域会写成
+                // 本地数字，请求体会变成非法 JSON，整个源直接挂掉。
+                else -> if (c < ' ') sb.append(String.format(java.util.Locale.ROOT, "\\u%04x", c.code)) else sb.append(c)
             }
         }
         sb.append('"')
@@ -455,38 +457,91 @@ class QqMusicSource : MusicSource {
      *
      * 顺序：`hex 字符串 → 3DES 解密 → zlib 解压 → 取出 XML 里的 LyricContent`。
      * 有些响应首部带长度前缀，所以先去掉前 8 个字符再解。
+     *
+     * **两处长度上限**（`hex` 字符数、解压后字节数）都抛中文 [IllegalStateException]：
+     * 载荷长度完全由源站决定，无上限时一个构造过的响应就能把堆打穿。
      */
     private fun decodeQrc(payload: String): String? =
         runCatching {
             val hex = payload.trim().removePrefix("QRC").trim()
             // 有些响应带 "hex=..." 前缀
             val pureHex = hex.substringAfter("hex=", hex)
+            // 解码前先卡长度：hex 每 2 个字符 = 1 字节密文，超限的载荷不必再解
+            if (pureHex.length > MAX_QRC_HEX_CHARS) {
+                throw IllegalStateException(
+                    "QQ 歌词载荷过大（${pureHex.length} 字符，上限 $MAX_QRC_HEX_CHARS），已拒绝",
+                )
+            }
             if (pureHex.length < 16) return@runCatching null
             val cipher = hexToBytes(pureHex)
             val plain = QrcTripleDes.decrypt(cipher, QRC_KEY.toByteArray(Charsets.UTF_8))
-            val text =
-                java.io.ByteArrayInputStream(plain).use { input ->
-                    java.util.zip
-                        .InflaterInputStream(input)
-                        .use { it.readBytes().toString(Charsets.UTF_8) }
-                }
+            val text = inflateBounded(plain)
             // 取出 <Lyric_1 LyricType="1" LyricContent="..."/>
-            val m = Regex("""<Lyric_\d+\s+LyricType="\d+"\s+LyricContent="([\s\S]*?)"\s*/>""").find(text)
+            val m = QRC_CONTENT.find(text)
             val content = m?.groupValues?.get(1) ?: text
             decodeXmlEntities(content)
         }.getOrElse { t ->
+            // 超限是「这份歌词不可用」，必须让上层看见，不能静默当成一次普通的解码失败
+            if (t is IllegalStateException) throw t
             Diag.log("qqmusic: qrc 解码失败 ${t.javaClass.simpleName}: ${t.message}")
             null
         }
 
+    /**
+     * 带上限的 zlib 解压（4MB）。
+     *
+     * `InflaterInputStream.readBytes()` 会一直读到流结束：压缩比 1000:1 的载荷
+     * 几 KB 就能膨胀到几百 MB。这里边读边计数，超过 [MAX_INFLATED_BYTES] 立刻中文报错。
+     */
+    private fun inflateBounded(compressed: ByteArray): String {
+        val out = java.io.ByteArrayOutputStream(minOf(64 * 1024, MAX_INFLATED_BYTES))
+        java.io.ByteArrayInputStream(compressed).use { input ->
+            java.util.zip.InflaterInputStream(input).use { inflater ->
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val n = inflater.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > MAX_INFLATED_BYTES) {
+                        throw IllegalStateException(
+                            "QQ 歌词解压后超过 ${MAX_INFLATED_BYTES / 1024 / 1024}MB，已拒绝（疑似解压炸弹）",
+                        )
+                    }
+                    out.write(buf, 0, n)
+                }
+            }
+        }
+        return String(out.toByteArray(), Charsets.UTF_8)
+    }
+
+    /**
+     * hex → 字节。
+     *
+     * 手写 nibble 拼接：旧实现 `clean.substring(i * 2, i * 2 + 2).toInt(16)` 每个字节
+     * 都要建一个临时 String 再解析，几百 KB 的 QRC 就是几十万次分配。
+     */
     private fun hexToBytes(hex: String): ByteArray {
-        val clean = hex.filter { it.isLetterOrDigit() }
+        val clean = hex.filter { hexDigit(it) != null }
+        // 奇数长度说明载荷被截断，旧实现会直接抛 StringIndexOutOfBounds；这里给明确原因
+        if (clean.length % 2 != 0) throw IllegalArgumentException("hex 字符数为奇数：${clean.length}")
         val out = ByteArray(clean.length / 2)
         for (i in out.indices) {
-            out[i] = clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            val hi = hexDigit(clean[i * 2]) ?: throw IllegalArgumentException("非法 hex 字符")
+            val lo = hexDigit(clean[i * 2 + 1]) ?: throw IllegalArgumentException("非法 hex 字符")
+            out[i] = ((hi shl 4) or lo).toByte()
         }
         return out
     }
+
+    /** 单个 hex 字符的数值；非法字符返回 null。 */
+    private fun hexDigit(ch: Char): Int? =
+        when (ch) {
+            in '0'..'9' -> ch - '0'
+            in 'a'..'f' -> ch - 'a' + 10
+            in 'A'..'F' -> ch - 'A' + 10
+            else -> null
+        }
 
     private fun decodeXmlEntities(text: String): String =
         text
@@ -539,6 +594,24 @@ class QqMusicSource : MusicSource {
     private companion object {
         /** QRC 3DES 密钥（与参考项目 `qq/source.js` 的 QRC_KEY 一致）。 */
         const val QRC_KEY = "!@#)(*$%123ZXC!@!@#)(NHL"
+
+        /**
+         * QRC 外层 XML 的 `LyricContent` 提取式。
+         *
+         * 提到 companion：旧实现每次解码都 `Regex(...)` 新建 —— 搜索/补取一轮下来
+         * 会重复编译同一个大正则，纯属浪费。
+         */
+        val QRC_CONTENT = Regex("""<Lyric_\d+\s+LyricType="\d+"\s+LyricContent="([\s\S]*?)"\s*/>""")
+
+        /** 解压后的歌词文本上限：4MB（正常 QRC 全量逐字只有几百 KB）。 */
+        const val MAX_INFLATED_BYTES = 4 * 1024 * 1024
+
+        /**
+         * hex 载荷的字符数上限：2 倍 [MAX_INFLATED_BYTES]。
+         *
+         * hex 是「1 字节 = 2 字符」，所以 4MB 密文对应 8M 字符；再大就不可能是歌词。
+         */
+        const val MAX_QRC_HEX_CHARS = MAX_INFLATED_BYTES * 2
 
         /** 搜索尝试顺序：Mobile 优先，Desktop 两台主机兜底。 */
         val QQ_SEARCH_ATTEMPTS =

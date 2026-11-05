@@ -23,11 +23,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import io.github.univers629.spwtagworkbench.core.EmptyState
@@ -279,50 +280,63 @@ private fun ColorRibbon(envelope: FloatArray) {
                 .clip(RoundedCornerShape(8.dp))
                 .background(palette.cardRaised)
                 .border(0.5.dp, palette.border, RoundedCornerShape(8.dp))
-                .drawBehind {
+                .drawWithCache {
                     val h = size.height
-                    if (h <= 2f) return@drawBehind
+                    val w = size.width
+                    // 尺寸过小（窗口动画首帧等）时保持原行为：什么都不画
+                    if (h <= 2f) {
+                        onDrawBehind { }
+                    } else if (envelope.isEmpty()) {
+                        // 无包络：底部一条淡分隔线
+                        val baseline = palette.border.copy(alpha = 0.4f)
+                        onDrawBehind {
+                            drawRect(color = baseline, topLeft = Offset(0f, h - 1f), size = Size(w, 1f))
+                        }
+                    } else {
+                        // 六段竖向渐变，**与大频谱同向**：底部橙红 → 顶部紫。
+                        // 大图里 y 越大（越靠下）频率比越小、色相越靠前（红），
+                        // 所以彩条也必须 bottom=橙、top=紫，否则两处观感会「上下颠倒」。
+                        val stops = floatArrayOf(0f, 0.0196f, 0.1296f, 0.3844f, 0.6724f, 1f)
+                        val colors =
+                            listOf(
+                                Color(255, 92, 24),
+                                Color(255, 218, 0),
+                                Color(31, 222, 76),
+                                Color(0, 190, 215),
+                                Color(42, 72, 204),
+                                Color(91, 27, 156),
+                            )
+                        // startY = 0（顶）→ endY = h（底）：0 号色（橙）在顶、末号色（紫）在底
+                        val brush =
+                            Brush.verticalGradient(
+                                colorStops = colors.mapIndexed { i, c -> stops[i] to c }.toTypedArray(),
+                                startY = 0f,
+                                endY = h,
+                            )
 
-                    // 六段竖向渐变，**与大频谱同向**：底部橙红 → 顶部紫。
-                    // 大图里 y 越大（越靠下）频率比越小、色相越靠前（红），
-                    // 所以彩条也必须 bottom=橙、top=紫，否则两处观感会「上下颠倒」。
-                    val stops = floatArrayOf(0f, 0.0196f, 0.1296f, 0.3844f, 0.6724f, 1f)
-                    val colors = listOf(
-                        Color(255, 92, 24),
-                        Color(255, 218, 0),
-                        Color(31, 222, 76),
-                        Color(0, 190, 215),
-                        Color(42, 72, 204),
-                        Color(91, 27, 156),
-                    )
-                    // startY = 0（顶）→ endY = h（底）：0 号色（橙）在顶、末号色（紫）在底
-                    val brush = Brush.verticalGradient(
-                        colorStops = colors.mapIndexed { i, c -> stops[i] to c }.toTypedArray(),
-                        startY = 0f,
-                        endY = h,
-                    )
+                        // 整条彩带一次填充：把所有像素列的「柱顶」并成一条闭合路径
+                        // （天际线），绘制阶段只有一次 drawPath。
+                        // 原来是每列一次带渐变 shader 的 drawRect，宽度 800+ 时就是 800+
+                        // 次 draw call，是全页最贵的绘制。路径形状与逐列画法完全同形
+                        // （每列 x..x+1 顶部都在 h - bar），渐变按绝对 y 采样，颜色比例不变。
+                        val skyline = Path()
+                        val columns = w.toInt().coerceAtLeast(1)
+                        skyline.moveTo(0f, h)
+                        for (x in 0 until columns) {
+                            val source =
+                                ((x.toFloat() * envelope.size) / columns)
+                                    .toInt()
+                                    .coerceIn(0, envelope.size - 1)
+                            val bar = maxOf(1f, envelope[source].coerceIn(0f, 1f) * (h - 2f))
+                            val top = h - bar
+                            // 先竖直到本列列顶，再横走 1px；相邻列之间自然形成台阶
+                            skyline.lineTo(x.toFloat(), top)
+                            skyline.lineTo(x + 1f, top)
+                        }
+                        skyline.lineTo(columns.toFloat(), h)
+                        skyline.close()
 
-                    if (envelope.isEmpty()) {
-                        drawRoundRect(
-                            color = palette.border.copy(alpha = 0.4f),
-                            topLeft = Offset(0f, h - 1f),
-                            size = Size(size.width, 1f),
-                        )
-                        return@drawBehind
-                    }
-
-                    // 每一个像素列画一根从底部起算的柱子：高度 = 包络 × (h-2)
-                    val columns = size.width.toInt().coerceAtLeast(1)
-                    for (x in 0 until columns) {
-                        val source = ((x.toFloat() * envelope.size) / columns)
-                            .toInt()
-                            .coerceIn(0, envelope.size - 1)
-                        val bar = maxOf(1f, envelope[source].coerceIn(0f, 1f) * (h - 2f))
-                        drawRect(
-                            brush = brush,
-                            topLeft = Offset(x.toFloat(), h - bar),
-                            size = Size(1f, bar),
-                        )
+                        onDrawBehind { drawPath(path = skyline, brush = brush) }
                     }
                 },
     )

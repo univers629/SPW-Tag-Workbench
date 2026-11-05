@@ -269,9 +269,18 @@ class KugouSource : MusicSource {
      *
      * 与参考项目 `decryptKrc` 完全一致。任何一步失败都返回 null，
      * 上层会回退到 lrc。
+     *
+     * **两处长度上限**：Base64 字符数、解压后字节数。载荷长度由源站决定，
+     * 不设上限时 `readBytes()` 会被一个压缩比极高的响应拖到内存耗尽；
+     * 超限抛中文 [IllegalStateException]，由调用方按「这份歌词不可用」处理。
      */
     private fun decodeKrc(content: String): String? =
         runCatching {
+            if (content.length > MAX_KRC_BASE64_CHARS) {
+                throw IllegalStateException(
+                    "酷狗歌词载荷过大（${content.length} 字符，上限 $MAX_KRC_BASE64_CHARS），已拒绝",
+                )
+            }
             val raw = java.util.Base64
                 .getDecoder()
                 .decode(content)
@@ -281,15 +290,41 @@ class KugouSource : MusicSource {
             for (i in body.indices) {
                 out[i] = (body[i].toInt() xor KRC_KEY[i % KRC_KEY.size]).toByte()
             }
-            java.io.ByteArrayInputStream(out).use { input ->
-                java.util.zip.InflaterInputStream(input).use { inflater ->
-                    inflater.readBytes().toString(Charsets.UTF_8)
-                }
-            }
+            inflateBounded(out)
         }.getOrElse { t ->
+            // 超限必须让上层看见，不能静默当成一次普通的解码失败
+            if (t is IllegalStateException) throw t
             Diag.log("kugou: krc 解码失败 ${t.javaClass.simpleName}: ${t.message}")
             null
         }
+
+    /**
+     * 带上限的 zlib 解压（4MB）。
+     *
+     * `InflaterInputStream.readBytes()` 会一直读到流结束：几 KB 的高压缩比载荷
+     * 就能膨胀到几百 MB。这里边读边计数，超过 [MAX_INFLATED_BYTES] 立刻中文报错。
+     */
+    private fun inflateBounded(compressed: ByteArray): String {
+        val out = java.io.ByteArrayOutputStream(minOf(64 * 1024, MAX_INFLATED_BYTES))
+        java.io.ByteArrayInputStream(compressed).use { input ->
+            java.util.zip.InflaterInputStream(input).use { inflater ->
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val n = inflater.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > MAX_INFLATED_BYTES) {
+                        throw IllegalStateException(
+                            "酷狗歌词解压后超过 ${MAX_INFLATED_BYTES / 1024 / 1024}MB，已拒绝（疑似解压炸弹）",
+                        )
+                    }
+                    out.write(buf, 0, n)
+                }
+            }
+        }
+        return String(out.toByteArray(), Charsets.UTF_8)
+    }
 
     /**
      * 拼签名 URL。
@@ -311,16 +346,18 @@ class KugouSource : MusicSource {
         return "$base?$query"
     }
 
+    // 必须锁 Locale.ROOT：默认 Locale 会把十六进制数字本地化（阿语下是 ٠١٢…），
+    // 签名串随之变成非 ASCII，酷狗整条源静默失效。
     private fun md5(text: String): String =
         MessageDigest
             .getInstance("MD5")
             .digest(text.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
+            .joinToString("") { String.format(java.util.Locale.ROOT, "%02x", it) }
 
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
 
     /** 剥掉搜索结果里的 `<em>` 之类的 HTML 标签。 */
-    private fun clean(value: String): String = value.replace(Regex("<[^>]+>"), "").trim()
+    private fun clean(value: String): String = value.replace(HTML_TAG, "").trim()
 
     private fun looksLikeImage(b: ByteArray): Boolean {
         if (b.size < 12) return false
@@ -332,6 +369,20 @@ class KugouSource : MusicSource {
 
     private companion object {
         const val SALT = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA"
+
+        /**
+         * 搜索结果里的 HTML 高亮标签（`<em>…</em>`）。
+         *
+         * 提到 companion：旧实现在 `clean()` 里每次调用都 `Regex(...)` 新建，
+         * 一次搜索要跑几十次，纯属重复编译。
+         */
+        val HTML_TAG = Regex("<[^>]+>")
+
+        /** 解压后的歌词文本上限：4MB（正常 KRC 全量逐字只有几百 KB）。 */
+        const val MAX_INFLATED_BYTES = 4 * 1024 * 1024
+
+        /** Base64 载荷的字符数上限：4MB 密文按 4/3 膨胀约 5.6M 字符，留到 8M。 */
+        const val MAX_KRC_BASE64_CHARS = 8 * 1024 * 1024
 
         /**
          * KRC 解码异或键（16 字节，与参考项目 `01_http_sign.js` 一致）。

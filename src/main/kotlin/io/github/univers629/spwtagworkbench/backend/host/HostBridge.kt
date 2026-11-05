@@ -4,6 +4,8 @@
 package io.github.univers629.spwtagworkbench.backend.host
 
 import io.github.univers629.spwtagworkbench.core.Diag
+import java.lang.reflect.Method
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 播放状态信号。
@@ -34,6 +36,60 @@ object HostBridge {
     private const val PLAYBACK_SERVICE = "com.xuncorp.voxzen.service.PlaybackService"
     private const val LYRICS_LOADER = "com.xuncorp.voxzen.service.PlaybackLyricsLoader"
     private const val MEDIA_ITEM = "com.xuncorp.pisces.PiscesMediaItem"
+
+    // ── 反射缓存 ─────────────────────────────────────────────────────────────
+    //
+    // 宿主这些单例与方法此前每次调用都重新 `Class.forName` + `getMethod`：
+    // 首次会触发宿主类加载/链接（磁盘 I/O），而这条路径会被点击处理器（倍速）
+    // 与每次播放开始走到。缓存按「类」与「类#方法(参数)」键控，
+    // 生命周期与插件一致 —— 插件类加载器一换，缓存随之重建，不会跨宿主版本复用。
+    //
+    // 失败也记一次就够：反复失败的调用只会刷日志，不能变成静默的 `null`。
+
+    private val singletonCache = ConcurrentHashMap<String, Any>()
+    private val methodCache = ConcurrentHashMap<String, Method>()
+    private val failedKeys = ConcurrentHashMap.newKeySet<String>()
+
+    /** 宿主单例（`…PlaybackController.INSTANCE` 这类）；失败返回 null 并记一次日志。 */
+    private fun singleton(className: String): Any? {
+        singletonCache[className]?.let { return it }
+        if (className in failedKeys) return null
+        val loader = HostBridge::class.java.classLoader
+        return try {
+            val instance = Class.forName(className, false, loader).getField("INSTANCE").get(null)
+            if (instance == null) {
+                failedKeys += className
+                null
+            } else {
+                singletonCache[className] = instance
+                instance
+            }
+        } catch (t: Throwable) {
+            failedKeys += className
+            Diag.log(
+                "reflect: $className.INSTANCE 不可用（${t.javaClass.simpleName}: ${t.message.orEmpty().take(80)}）",
+            )
+            null
+        }
+    }
+
+    /** 缓存反射方法；失败日志带完整签名，便于判断是「改名」还是「参数变了」。 */
+    private fun method(
+        target: Any,
+        name: String,
+        vararg params: Class<*>,
+    ): Method? {
+        val key = "${target.javaClass.name}#$name(${params.joinToString(",") { it.name }})"
+        methodCache[key]?.let { return it }
+        if (key in failedKeys) return null
+        return try {
+            target.javaClass.getMethod(name, *params).also { methodCache[key] = it }
+        } catch (t: Throwable) {
+            failedKeys += key
+            Diag.log("reflect: 找不到 $key（${t.javaClass.simpleName}）")
+            null
+        }
+    }
 
     /**
      * 写入前释放宿主对目标文件的占用。
@@ -91,33 +147,21 @@ object HostBridge {
      */
     fun setPlaybackSpeed(speed: Float): Boolean {
         val controller = playbackControllerOrNull() ?: return false
+        val change = method(controller, "changeSpeed", java.lang.Float.TYPE) ?: return false
         return runCatching {
-            controller.javaClass
-                .getMethod("changeSpeed", Float::class.javaPrimitiveType)
-                .invoke(controller, speed)
+            change.invoke(controller, speed)
             Diag.log("speed: 已设为 $speed")
             true
         }.getOrElse { t ->
-            Diag.log("speed: changeSpeed 失败 ${t.javaClass.simpleName}")
+            // invoke 的异常被包在 InvocationTargetException 里：取 cause 才是宿主真正的报错
+            val cause = t.cause ?: t
+            Diag.log("speed: changeSpeed 失败 ${cause.javaClass.simpleName}: ${cause.message.orEmpty().take(80)}")
             false
         }
     }
 
-    /** 读取宿主当前播放倍速；取不到返回 null。 */
-    fun currentPlaybackSpeed(): Float? {
-        val controller = playbackControllerOrNull() ?: return null
-        return runCatching {
-            controller.javaClass.getMethod("getPlaybackSpeed").invoke(controller) as? Float
-        }.getOrNull()
-    }
-
-    /** 取 PlaybackController 单例；失败返回 null。 */
-    private fun playbackControllerOrNull(): Any? {
-        val loader = HostBridge::class.java.classLoader
-        return runCatching {
-            Class.forName(PLAYBACK_CONTROLLER, false, loader).getField("INSTANCE").get(null)
-        }.getOrNull()
-    }
+    /** 取 PlaybackController 单例；失败返回 null（原因见 [singleton] 的日志）。 */
+    private fun playbackControllerOrNull(): Any? = singleton(PLAYBACK_CONTROLLER)
 
     /**
      * 释放宿主的音频引擎（写盘前必须先做）。
@@ -181,30 +225,18 @@ object HostBridge {
      * @return 是否成功触发
      */
     fun refreshLibrary(reason: String): Boolean {
-        val loader = HostBridge::class.java.classLoader
-        val clazz =
-            try {
-                Class.forName(REPO_SERVICE, false, loader)
-            } catch (t: Throwable) {
-                Diag.log("refresh: 找不到 $REPO_SERVICE（${t.javaClass.simpleName}）")
-                return false
-            }
         val instance =
-            try {
-                clazz.getField("INSTANCE").get(null)
-            } catch (t: Throwable) {
-                Diag.log("refresh: $REPO_SERVICE 无 INSTANCE 字段")
+            singleton(REPO_SERVICE) ?: run {
+                Diag.log("refresh: $REPO_SERVICE 不可用（无 INSTANCE 或类不存在）")
                 return false
             }
-        val method =
-            try {
-                clazz.getMethod("rebuildMusicLibrary")
-            } catch (t: Throwable) {
-                Diag.log("refresh: $REPO_SERVICE 无 rebuildMusicLibrary()，可用=${clazz.methods.joinToString { it.name }}")
+        val rebuild =
+            method(instance, "rebuildMusicLibrary") ?: run {
+                Diag.log("refresh: $REPO_SERVICE 无 rebuildMusicLibrary()，可用=${instance.javaClass.methods.joinToString { it.name }}")
                 return false
             }
         try {
-            method.invoke(instance)
+            rebuild.invoke(instance)
             Diag.log("refresh: 已触发音乐库重读（$reason）")
             return true
         } catch (t: Throwable) {
@@ -369,32 +401,6 @@ object HostBridge {
             false
         }
     }
-
-    /**
-     * 只读探测：宿主曲库里这条 id 是否存在，用于区分「id 不对」与「播放链路不对」。
-     *
-     * 读 `PlaybackController.playbackQueueState` 当前队列里的曲目 id 集合。
-     * id getter 是**混淆名**，按宿主版本从 [HostPointResolver] 取，
-     * 取不到就返回空列表（不猜名字）。
-     */
-    fun hostQueueIds(): List<String> =
-        try {
-            val getter =
-                HostPointResolver.resolveMediaItemIdGetter()
-                    ?: return emptyList()
-            val loader = HostBridge::class.java.classLoader
-            val pc = Class.forName(PLAYBACK_CONTROLLER, false, loader).getField("INSTANCE").get(null)
-            val state = pc.javaClass.getMethod("getPlaybackQueueState").invoke(pc)
-            val value = state?.javaClass?.getMethod("getValue")?.invoke(state)
-            val items = value?.javaClass?.getMethod("getMediaItems")?.invoke(value) as? List<*>
-            items
-                ?.mapNotNull { mi ->
-                    runCatching { mi?.javaClass?.getMethod(getter)?.invoke(mi) as? String }.getOrNull()
-                }.orEmpty()
-        } catch (t: Throwable) {
-            Diag.log("queue-ids: 读取失败 ${t.javaClass.simpleName}")
-            emptyList()
-        }
 
     private fun normalize(path: String): String = path.replace('/', '\\').trim().lowercase()
 }

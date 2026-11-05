@@ -53,9 +53,6 @@ object OggTags {
         val payloadStart: Int,
     ) {
         val payloadLen: Int get() = lacing.sum()
-
-        /** 该页最后一个包是否在此页结束（最后一段 < 255）。 */
-        val endsWithPacketBoundary: Boolean get() = lacing.isNotEmpty() && lacing.last() < 255
     }
 
     /**
@@ -67,6 +64,9 @@ object OggTags {
      * 要读 100 MB，而曲目扫描对每个文件都会调到这里。
      */
     private const val MAX_READ_BYTES = 8L * 1024 * 1024
+
+    /** 单个注释包最多解析的条目数：防止损坏的 count 字段导致长时间循环。 */
+    private const val MAX_COMMENT_ITEMS = 100_000
 
     /** 读取注释；不是 Ogg/Opus 或没有注释时返回 null。 */
     fun read(file: File): Comment? =
@@ -136,6 +136,12 @@ object OggTags {
     /**
      * 写入/删除注释键。
      *
+     * 解析页表需要看到整份文件（页链 + CRC 都要校验），这一次 `readBytes()` 保留；
+     * 但**不再往内存里拼第二份完整输出**：旧的 `ByteArrayOutputStream(size+4096)`
+     * → `toByteArray()` → `writeBytes` 会让 100MB Opus 的瞬时占用 ≈ 300MB。
+     * 现在把「注释页之前 / 重新分页的注释页 / 注释页之后」三段直接流式写到同目录
+     * 临时文件，写完 `fsync` 再替换原文件；页序号与 CRC 的重算逻辑不变。
+     *
      * @param values 键 → 值（null 表示删除）；同键多值请用 [pictures]
      * @param pictures 不为 null 时整体替换所有 `METADATA_BLOCK_PICTURE`
      */
@@ -147,8 +153,14 @@ object OggTags {
         val bytes = file.readBytes()
         val pages = parsePages(bytes) ?: throw IllegalStateException("不是可识别的 Ogg 容器")
         val range = packetPageIndex(bytes, pages) ?: throw IllegalStateException("找不到 OpusTags 注释包")
-        val firstPageIndex = range.first
-        val pageCount = range.second
+        val firstPageIndex = range.firstPage
+        val pageCount = range.pageCount
+        // 重排是「整页替换」：只有注释包**独占**它所在的每一页才安全。
+        // 与别的包共用页面（例如 OpusTags 与音频包同页、或 OpusHead 与 OpusTags 同页）时，
+        // 整页负载被换掉会把同页的其它包一起丢掉 —— 那是静默的音频丢失。
+        if (!range.startsAtPageStart || !range.endsAtPageEnd) {
+            throw IllegalStateException("注释包与音频包共用页面，暂不支持重排")
+        }
         val current = readCommentFromPages(bytes, pages, firstPageIndex, pageCount).toMutableList()
         for ((key, value) in values) {
             current.removeAll { it.first.equals(key, ignoreCase = true) }
@@ -161,24 +173,74 @@ object OggTags {
             }
         }
         val payload = buildComment(current)
-        val lastPage = pages[firstPageIndex + pageCount - 1]
-        if (!lastPage.endsWithPacketBoundary && pageCount != 1) {
-            throw IllegalStateException("注释包与音频包共用页面，暂不支持重排")
-        }
         val newPages = repackPages(pages[firstPageIndex], payload)
         val delta = newPages.size - pageCount
-        val out = java.io.ByteArrayOutputStream(bytes.size + 4096)
-        out.write(bytes, 0, pages[firstPageIndex].offset)
-        newPages.forEach { out.write(it) }
-        for (i in (firstPageIndex + pageCount) until pages.size) {
-            val page = pages[i]
-            val raw = bytes.copyOfRange(page.offset, page.offset + page.totalLen)
-            if (delta != 0) putLe32(raw, 18, page.sequence + delta)
-            putLe32(raw, 22, 0)
-            putLe32(raw, 22, crc32(raw))
-            out.write(raw)
+        val parent = file.absoluteFile.parentFile ?: throw IllegalStateException("Ogg 文件没有父目录")
+        // 临时文件名带 .spw-write- 标记：扫描器据此排除，避免把写了一半的副本当歌曲导入
+        val temp = File.createTempFile(".${file.name}.spw-write-ogg-", ".tmp", parent)
+        var preserved = false
+        try {
+            java.io.FileOutputStream(temp).use { out ->
+                // 注释页之前：原样转发
+                out.write(bytes, 0, pages[firstPageIndex].offset)
+                // 重新分页后的注释页
+                newPages.forEach { out.write(it) }
+                // 注释页之后：只改序号与 CRC，音频包一个字节不动
+                for (i in (firstPageIndex + pageCount) until pages.size) {
+                    val page = pages[i]
+                    val raw = bytes.copyOfRange(page.offset, page.offset + page.totalLen)
+                    if (delta != 0) putLe32(raw, 18, page.sequence + delta)
+                    putLe32(raw, 22, 0)
+                    putLe32(raw, 22, crc32(raw))
+                    out.write(raw)
+                }
+                // 先落盘再替换：没有 fsync 时断电可能留下「改名成功但内容为空」的文件
+                out.channel.force(true)
+            }
+            try {
+                replaceFile(temp, file)
+            } catch (t: Throwable) {
+                // 替换失败时原文件可能已被删掉：此时临时文件是唯一副本，finally 不能删
+                preserved = !file.exists()
+                throw t
+            }
+        } finally {
+            // preserved 时临时文件是唯一副本，绝不能删
+            if (!preserved && temp.exists()) temp.delete()
         }
-        file.writeBytes(out.toByteArray())
+    }
+
+    /**
+     * 用临时文件替换原文件（fsync 已在上一步写完时完成）。
+     *
+     * 顺序与 `AudioTagWriter.replaceFile`（backend.write）一致：先试原子改名，
+     * 失败退回「先删后改名」。读层不便依赖写层的私有 helper，这里保留一份最小实现；
+     * 最坏情况下把临时文件改名成 `<原名>.recovery` 留在原目录，绝不两条路径都删。
+     */
+    private fun replaceFile(
+        temp: File,
+        target: File,
+    ) {
+        val atomic =
+            runCatching {
+                java.nio.file.Files.move(
+                    temp.toPath(),
+                    target.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        if (atomic.isSuccess) return
+        // 原子改名不可用（正在播放 / 被宿主打开 / 网络共享）：退回先删后改名
+        if (!target.delete()) throw IllegalStateException("Ogg 注释写入后替换原文件失败：${target.name}")
+        if (temp.renameTo(target)) return
+        // 原文件已删、改名又失败：临时文件是仅存副本，改名成 .recovery 保留
+        val parent = target.absoluteFile.parentFile
+        val recovery = if (parent == null) null else File(parent, target.name + ".recovery")
+        if (recovery != null && temp.renameTo(recovery)) {
+            throw IllegalStateException("Ogg 注释写入后替换原文件失败，已保留恢复文件 ${recovery.name}")
+        }
+        throw IllegalStateException("Ogg 注释写入后替换原文件失败，临时文件留在 ${temp.name}")
     }
 
     /** FLAC PICTURE 块 → Base64，用于写 `METADATA_BLOCK_PICTURE`。 */
@@ -281,23 +343,43 @@ object OggTags {
         return if (pages.isEmpty()) null else pages
     }
 
-    /** 返回（注释包起始页索引，跨越页数）。 */
+    /** 注释包在页表里的位置，以及它是否独占首末两页。 */
+    private class PacketRange(
+        val firstPage: Int,
+        val pageCount: Int,
+        /** 注释包正好从该页负载的首字节开始（页内没有更早的包）。 */
+        val startsAtPageStart: Boolean,
+        /** 注释包正好结束在该页负载末尾（页内没有后续的包）。 */
+        val endsAtPageEnd: Boolean,
+    )
+
+    /** 返回注释包的位置信息；找不到时返回 null。 */
     private fun packetPageIndex(
         bytes: ByteArray,
         pages: List<Page>,
-    ): Pair<Int, Int>? {
+    ): PacketRange? {
         var pending = java.io.ByteArrayOutputStream()
         var startPage = -1
+        var packetStart = -1
         for ((index, page) in pages.withIndex()) {
+            val payloadEnd = page.payloadStart + page.payloadLen
             var offset = page.payloadStart
             for (seg in page.lacing) {
-                if (pending.size() == 0) startPage = index
+                if (pending.size() == 0) {
+                    startPage = index
+                    packetStart = offset
+                }
                 pending.write(bytes, offset, seg)
                 offset += seg
                 if (seg < 255) {
                     val packet = pending.toByteArray()
                     if (startsWithAscii(packet, "OpusTags")) {
-                        return startPage to (index - startPage + 1)
+                        return PacketRange(
+                            firstPage = startPage,
+                            pageCount = index - startPage + 1,
+                            startsAtPageStart = packetStart == pages[startPage].payloadStart,
+                            endsAtPageEnd = offset == payloadEnd,
+                        )
                     }
                     pending = java.io.ByteArrayOutputStream()
                     startPage = -1
@@ -375,12 +457,16 @@ object OggTags {
         var p = 8
         if (p + 4 > packet.size) return null
         val vendorLen = le32(packet, p)
+        // 长度字段是**无符号**的：按 Int 直接加会得到负数并让 p 倒退，
+        // 后面的 count 就会从错位处读出天文数字
+        if (vendorLen < 0 || vendorLen > packet.size - p - 4) return null
         p += 4 + vendorLen
         if (p + 4 > packet.size) return null
-        val count = le32(packet, p)
+        // 同上：count 为负时 repeat(-1) 会直接抛异常，先按无符号收敛再限幅
+        val count = (le32(packet, p).toLong() and 0xFFFF_FFFFL).coerceAtMost(MAX_COMMENT_ITEMS.toLong()).toInt()
         p += 4
         val values = mutableListOf<Pair<String, String>>()
-        repeat(count.coerceAtMost(100_000)) {
+        repeat(count) {
             if (p + 4 > packet.size) return@repeat
             val len = le32(packet, p)
             p += 4

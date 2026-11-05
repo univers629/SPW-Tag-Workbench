@@ -5,6 +5,7 @@ package io.github.univers629.spwtagworkbench.backend.read
 
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
 
 /**
  * 容器结构扫描：把文件里的「块 / 帧 / 标签区」列出来，供信息页只读展示。
@@ -14,6 +15,13 @@ import java.io.RandomAccessFile
  */
 object ContainerLayout {
     private const val MAX_BLOCKS = 64
+
+    /**
+     * MPEG 帧扫描的读窗口大小。
+     *
+     * 一次读 64 KiB 后在窗口内按帧长滑窗，只有窗口剩余不足一个帧头时才补读。
+     */
+    private const val MPEG_WINDOW = 64 * 1024
 
     fun blocks(
         file: File,
@@ -109,11 +117,32 @@ object ContainerLayout {
                 var frames = 0
                 var bytes = 0L
                 val end = raf.length() - if (hasId3v1(raf)) 128 else 0
+                // **顺序读窗口，而不是「每帧 seek + readFully(4)」**：一首 5 分钟的歌
+                // 有上万帧（上限 40 万），逐帧 seek 就是同样次数的系统调用，而头部
+                // 往往只有 1~3 KB。窗口一次读 64 KiB 能覆盖几十帧，后续帧头直接在
+                // 缓冲里取；只有窗口剩余不足一个帧头时才补读。
+                // 顺带把随机访问变成顺序访问：系统文件缓存与预读只对顺序读有效。
+                val window = ByteBuffer.allocate(MPEG_WINDOW)
+                var windowStart = 0L
+                var windowLen = 0
                 while (pos + 4 <= end && frames < 400_000) {
-                    raf.seek(pos)
-                    val h = ByteArray(4)
-                    raf.readFully(h)
-                    val frameSize = mpegFrameSize(h) ?: break
+                    // 帧头不在窗口内（首个窗口，或已滑到窗口尾）时，从当前 pos 补读一窗
+                    if (pos < windowStart || pos + 4 > windowStart + windowLen) {
+                        val want = minOf(MPEG_WINDOW.toLong(), end - pos).toInt()
+                        window.clear()
+                        var got = 0
+                        // 文件系统可能短读：读到 want 或 EOF 为止
+                        while (got < want) {
+                            val n = raf.channel.read(window, pos + got)
+                            if (n <= 0) break
+                            got += n
+                        }
+                        // 连一个帧头都读不到（文件截断）：停止，保留已统计的帧
+                        if (got < 4) break
+                        windowStart = pos
+                        windowLen = got
+                    }
+                    val frameSize = mpegFrameSize(window, (pos - windowStart).toInt()) ?: break
                     frames++
                     bytes += frameSize
                     pos += frameSize
@@ -125,15 +154,20 @@ object ContainerLayout {
     /**
      * 解析一个 MPEG 音频帧头，返回**整帧字节数**；不是合法帧头返回 null。
      *
+     * [h] 是读窗口，[off] 是帧头在窗口内的下标：解析只读 3 个字节，不复制出来。
+     *
      * 版本编码：`00`=MPEG2.5、`10`=MPEG2、`11`=MPEG1（`01` 保留）。
      * 层编码：`01`=Layer III、`10`=Layer II、`11`=Layer I（`00` 保留）。
      * 帧长公式：Layer I 为 `(12×bitrate/fs+pad)×4`，Layer III 的 LSF（MPEG2/2.5）
      * 为 `72×bitrate/fs+pad`，其余为 `144×bitrate/fs+pad`。
      */
-    private fun mpegFrameSize(h: ByteArray): Long? {
-        val b0 = h[0].toInt() and 0xFF
-        val b1 = h[1].toInt() and 0xFF
-        val b2 = h[2].toInt() and 0xFF
+    private fun mpegFrameSize(
+        h: ByteBuffer,
+        off: Int,
+    ): Long? {
+        val b0 = h.get(off).toInt() and 0xFF
+        val b1 = h.get(off + 1).toInt() and 0xFF
+        val b2 = h.get(off + 2).toInt() and 0xFF
         // 11 位同步字 + 版本/层都不能是保留值
         if (b0 != 0xFF || (b1 and 0xE0) != 0xE0) return null
         val version =

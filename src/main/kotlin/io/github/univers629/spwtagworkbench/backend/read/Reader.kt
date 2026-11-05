@@ -265,21 +265,27 @@ object CoverStore {
      * 读全部内嵌图片（带类型与描述）。
      *
      * 与 [loadFromFile] 分开缓存：单图那条路径只关心第一张，这里要全部。
+     *
+     * 锁只护缓存读写，整文件解析在锁外（与 [loadFromFile] 同一口径）：
+     * 否则封面首屏解析一首大文件时，其它线程连缓存命中都要排在全局锁后。
      */
-    @Synchronized
     fun readPictures(path: String): List<EmbeddedPicture> {
         if (path.isBlank()) return emptyList()
-        picCache[path]?.let { hit ->
-            picOrder.remove(path)
-            picOrder.addLast(path)
-            return hit
-        }
+        cachedPictures(path)?.let { return it }
         val file = File(path)
         if (!file.isFile) return emptyList()
 
-        val list =
+        // 容器只判一次：detect 每次都要重开文件读头部，原来同一函数里判了 5 次
+        val kind = ContainerKind.detect(file)
+
+        // 解析异常返回 null：**不写负缓存** —— 一次瞬时失败（文件被宿主占用 /
+        // 网络盘抖动）若被当成「这首没有图片」缓存起来，该曲目会一直显示空白，
+        // 直到被容量淘汰为止；不缓存则下次还能重试。
+        val list: List<EmbeddedPicture>? =
             try {
-                if (ContainerKind.detect(file) == ContainerKind.DFF) {
+                // TTA 既可能用 ID3v2 也可能用尾部 APEv2：ID3v2 只读一次，读不到再落到 APEv2 分支
+                val id3 = if (kind == ContainerKind.TTA) Id3v2.read(file) else null
+                if (kind == ContainerKind.DFF) {
                     DffTags.read(file)?.pictures?.map { pic ->
                         EmbeddedPicture(
                             type = pic.type,
@@ -288,7 +294,7 @@ object CoverStore {
                             mime = pic.mime.ifBlank { CoverMime.detect(pic.bytes) },
                         )
                     } ?: emptyList()
-                } else if (ContainerKind.detect(file) == ContainerKind.AAC) {
+                } else if (kind == ContainerKind.AAC) {
                     Id3v2.read(file)?.pictures?.map { pic ->
                         EmbeddedPicture(
                             type = pic.type,
@@ -297,7 +303,7 @@ object CoverStore {
                             mime = pic.mime.ifBlank { CoverMime.detect(pic.bytes) },
                         )
                     } ?: emptyList()
-                } else if (ContainerKind.detect(file) == ContainerKind.OPUS) {
+                } else if (kind == ContainerKind.OPUS) {
                     OggTags.pictures(file).map { pic ->
                         EmbeddedPicture(
                             type = pic.type,
@@ -306,16 +312,16 @@ object CoverStore {
                             mime = pic.mime.ifBlank { CoverMime.detect(pic.bytes) },
                         )
                     }
-                } else if (ContainerKind.detect(file) == ContainerKind.TTA && Id3v2.read(file) != null) {
-                    Id3v2.read(file)?.pictures?.map { pic ->
+                } else if (kind == ContainerKind.TTA && id3 != null) {
+                    id3.pictures.map { pic ->
                         EmbeddedPicture(
                             type = pic.type,
                             description = pic.description,
                             bytes = pic.bytes,
                             mime = pic.mime.ifBlank { CoverMime.detect(pic.bytes) },
                         )
-                    } ?: emptyList()
-                } else if (ContainerKind.detect(file).isApeV2) {
+                    }
+                } else if (kind.isApeV2) {
                     // APEv2 容器（APE / WV / TAK / TTA / MPC）：标签库不支持，直接用尾部标签
                     val tag = ApeV2.read(file)
                     val cover = tag?.item(ApeV2.Key.COVER_FRONT)?.value?.let { ApeV2.coverBytes(it) }
@@ -350,15 +356,37 @@ object CoverStore {
                 }
             } catch (t: Throwable) {
                 Diag.log("pictures: 读取失败 ${file.name} ${t.javaClass.simpleName}")
-                emptyList()
+                // 读取异常：返回空但**不缓存**，下次还能重试
+                null
             }
 
+        // null = 读取异常，直接返回空
+        if (list == null) return emptyList()
+        // 读取成功但没有图片是真实结论，照常缓存，避免每次重新解析
+        storePictures(path, list)
+        return list
+    }
+
+    /** 命中缓存并刷新访问序；未命中返回 null。锁只在这一步持有。 */
+    @Synchronized
+    private fun cachedPictures(path: String): List<EmbeddedPicture>? {
+        val hit = picCache[path] ?: return null
+        picOrder.remove(path)
+        picOrder.addLast(path)
+        return hit
+    }
+
+    /** 写入多图缓存，按条数与字节淘汰。锁只在这一步持有。 */
+    @Synchronized
+    private fun storePictures(
+        path: String,
+        list: List<EmbeddedPicture>,
+    ) {
         picCache.put(path, list)?.let { picCachedBytes -= bytesOf(it) }
         picCachedBytes += bytesOf(list)
         picOrder.remove(path)
         picOrder.addLast(path)
         trimPicCache()
-        return list
     }
 
     /** 写入封面后清掉该曲目的图片缓存，否则界面还是旧图。 */

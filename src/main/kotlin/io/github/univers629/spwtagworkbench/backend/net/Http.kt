@@ -10,6 +10,7 @@ import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URLEncoder
 import java.net.UnknownHostException
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * HTTP 客户端（单例）。
@@ -40,9 +41,10 @@ object Http {
      * `2 × timeoutMs × (retries + 1)`。各音源显式传 7000 / 8000 / 9000，
      * 最坏会到 16~36 秒，远超任何合理的界面等待。
      *
-     * **本常量是硬上限，由 [get] 自己执行**：每次尝试的上限取
+     * **本常量是硬上限，由 [requestWithBudget] 统一执行**：每次尝试的上限取
      * `min(调用方要求, 剩余预算 / 2)`（除以 2 是给 connect 与 read 各留一半），
      * 因此总耗时被压在 [SOURCE_BUDGET_MS] 附近，不依赖调用方自觉。
+     * `get` 之外的入口走同一条预算逻辑，各自的预算见 [POST_BUDGET_MS] / [IMAGE_BUDGET_MS]。
      *
      * 为什么不靠外层超时兜底：音源实现走 `HttpURLConnection` 的**阻塞 IO**，
      * 没有挂起点，`Aggregator` 的 `withTimeoutOrNull` **无法中断它**
@@ -54,71 +56,90 @@ object Http {
      */
     const val SOURCE_BUDGET_MS = 7000L
 
+    /**
+     * `postJson` / `postForm` 的**总预算**（含连接、发送、读取）。
+     *
+     * 这两个入口原本直接调 [request]，只设了单次的 `connectTimeout` / `readTimeout`，
+     * 一次最坏 `2 × timeoutMs`（默认 10s 时就是 20s）。8.5s 与 [SOURCE_BUDGET_MS]
+     * 同一量级，又给网易云 `cloudsearch/pc` 这类慢接口留了余量。
+     */
+    private const val POST_BUDGET_MS = 8500L
+
+    /**
+     * `getBytes`（封面下载）的**总预算**。
+     *
+     * 封面比 JSON 大，单次读取需要更长时间；但仍远小于原来「连接 9s + 读取 9s = 18s」
+     * 的最坏耗时，队列里排队的候选图能更快轮到下一张。
+     */
+    private const val IMAGE_BUDGET_MS = 12000L
+
     /** 剩余预算低于此值就不再重试：一次注定来不及的尝试只会多等。 */
     private const val MIN_RETRY_BUDGET_MS = 1200L
 
+    /**
+     * 发起 GET。
+     *
+     * @param isActive 取消判据（**尾部参数，带默认值**：既有调用点不必改动）。
+     *   在协程里调用时传 `{ coroutineContext.isActive }`，排队等闸门许可才真正可放弃；
+     *   阻塞 IO 本身仍不可中断，但至少不会再「已经取消还给别人白跑一个请求」。
+     */
     fun get(
         url: String,
         query: Map<String, String> = emptyMap(),
         headers: Map<String, String> = emptyMap(),
         timeoutMs: Long = 8000,
         retries: Int = 1,
-    ): Response {
-        val full = buildUrl(url, query)
-        val startedAt = System.nanoTime()
-
-        fun elapsedMs(): Long = (System.nanoTime() - startedAt) / 1_000_000
-
-        var attempt = 0
-        var lastError = ""
-        while (attempt <= retries) {
-            attempt++
-            // 每次尝试都必须落在剩余预算内。除以 2 是因为单次尝试会先 connect 再 read，
-            // 两者各自计时且各自取这个上限，所以「一次尝试」最坏占用 2 倍。
-            val remainingMs = SOURCE_BUDGET_MS - elapsedMs()
-            val attemptMs = minOf(timeoutMs, (remainingMs / 2).coerceAtLeast(1L))
-            val result = once(full, headers, attemptMs)
-            if (result.ok) return result
-            if (result.status in 400..499) return result
-            lastError = result.error
-            val leftAfter = SOURCE_BUDGET_MS - elapsedMs()
-            if (attempt <= retries && leftAfter >= MIN_RETRY_BUDGET_MS) {
-                Diag.log("http: 第 $attempt 次失败（${result.error.take(60)}），剩余 ${leftAfter}ms 预算，重试")
-            } else {
-                break
-            }
-        }
-        return Response(status = -1, body = "", error = lastError.ifEmpty { "请求失败" })
-    }
+        isActive: () -> Boolean = { true },
+    ): Response =
+        // 总预算与分片策略原样保留，实现下沉到 requestWithBudget（四个入口共用）
+        requestWithBudget(
+            url = buildUrl(url, query),
+            method = "GET",
+            body = null,
+            headers = headers,
+            timeoutMs = timeoutMs,
+            budgetMs = SOURCE_BUDGET_MS,
+            maxBytes = MAX_RESPONSE_BYTES,
+            overflow = Overflow.TRUNCATE,
+            retries = retries,
+            isActive = isActive,
+        ).toResponse()
 
     /** 下载二进制（封面用）。失败返回 null。 */
     fun getBytes(
         url: String,
         timeoutMs: Long = 10000,
+        isActive: () -> Boolean = { true },
     ): ByteArray? {
         if (url.isBlank()) return null
-        return NetGate.run {
-            var connection: HttpURLConnection? = null
-            try {
-                connection = URI.create(url).toURL().openConnection() as HttpURLConnection
-                connection.connectTimeout = timeoutMs.toInt()
-                connection.readTimeout = timeoutMs.toInt()
-                connection.setRequestProperty("User-Agent", USER_AGENT)
-                if (connection.responseCode in 200..299) {
-                    readBoundedBytes(connection, url)
-                } else {
-                    Diag.log("http: 下载 HTTP ${connection.responseCode} $url")
-                    null
-                }
-            } catch (t: Throwable) {
-                Diag.log("http: 下载失败 ${describe(t)}")
+        // 总预算 [IMAGE_BUDGET_MS]、不重试（与改动前一致），超限直接放弃而不是截断
+        val raw =
+            requestWithBudget(
+                url = url,
+                method = "GET",
+                body = null,
+                // 原来这条路径不设 Accept（默认 */*），显式写出来免得被 JSON 的默认头带偏
+                headers = mapOf("Accept" to "image/*,*/*"),
+                timeoutMs = timeoutMs,
+                budgetMs = IMAGE_BUDGET_MS,
+                maxBytes = MAX_IMAGE_BYTES,
+                overflow = Overflow.ABANDON,
+                retries = 0,
+                isActive = isActive,
+            )
+        return when {
+            raw.ok -> raw.body
+            raw.oversize -> {
+                Diag.log("http: 响应超过 ${MAX_IMAGE_BYTES / 1024 / 1024}MB，放弃 ${url.take(96)}")
                 null
-            } finally {
-                try {
-                    connection?.disconnect()
-                } catch (_: Throwable) {
-                    // 忽略
-                }
+            }
+            raw.status > 0 -> {
+                Diag.log("http: 下载 HTTP ${raw.status} $url")
+                null
+            }
+            else -> {
+                Diag.log("http: 下载失败 ${raw.error}")
+                null
             }
         }
     }
@@ -134,7 +155,8 @@ object Http {
         body: String,
         headers: Map<String, String> = emptyMap(),
         timeoutMs: Long = 10000,
-    ): Response = request(url, headers, timeoutMs, body)
+        isActive: () -> Boolean = { true },
+    ): Response = post(url, body, headers, timeoutMs, isActive)
 
     /** POST JSON 文本（QQ 的 musicu.fcg 要这样发）。 */
     fun postJson(
@@ -142,26 +164,132 @@ object Http {
         body: String,
         headers: Map<String, String> = emptyMap(),
         timeoutMs: Long = 10000,
-    ): Response = request(url, headers, timeoutMs, body)
+        isActive: () -> Boolean = { true },
+    ): Response = post(url, body, headers, timeoutMs, isActive)
 
-    private fun once(
-        fullUrl: String,
+    /** 两个 POST 入口共用的实现：总预算 [POST_BUDGET_MS]，不重试（与改动前一致）。 */
+    private fun post(
+        url: String,
+        body: String,
         headers: Map<String, String>,
         timeoutMs: Long,
-    ): Response = request(fullUrl, headers, timeoutMs, null)
+        isActive: () -> Boolean,
+    ): Response =
+        requestWithBudget(
+            url = url,
+            method = "POST",
+            body = body.toByteArray(Charsets.UTF_8),
+            headers = headers,
+            timeoutMs = timeoutMs,
+            budgetMs = POST_BUDGET_MS,
+            maxBytes = MAX_RESPONSE_BYTES,
+            overflow = Overflow.TRUNCATE,
+            retries = 0,
+            isActive = isActive,
+        ).toResponse()
 
+    /**
+     * 带**总预算**的请求（四个对外入口共用）。
+     *
+     * 预算语义与 [get] 原先的循环完全相同：
+     * - 每次尝试的上限取 `min(timeoutMs, 剩余预算 / 2)`；除以 2 是给 connect 与 read
+     *   各留一半，单次尝试最坏占用 2 倍；
+     * - 失败后剩余预算不足 [MIN_RETRY_BUDGET_MS] 就不再重试，直接放弃。
+     *
+     * 为什么必须下沉到这一层：`postJson` / `postForm` / `getBytes` 原先直接调 [request]，
+     * 只设了单次的 `connectTimeout` / `readTimeout`，一次最坏 `2 × timeoutMs`；
+     * 而外层 `withTimeoutOrNull` 对阻塞 IO 无效（见 [SOURCE_BUDGET_MS] 的说明），
+     * 所以限时必须由每个入口自己完成。调用方传的 `timeoutMs` 仍然生效（取两者最小值）。
+     *
+     * @param maxBytes 响应体上限；超限时按 [overflow] 处理。
+     * @param isActive 取消判据，透传给 [NetGate.run]；默认恒为 `true`。
+     * @return 内部结果，由调用方折成 [Response] 或字节数组。
+     */
+    private fun requestWithBudget(
+        url: String,
+        method: String,
+        body: ByteArray?,
+        headers: Map<String, String>,
+        timeoutMs: Long,
+        budgetMs: Long,
+        maxBytes: Int,
+        overflow: Overflow,
+        retries: Int,
+        isActive: () -> Boolean,
+    ): Raw {
+        val startedAt = System.nanoTime()
+
+        fun elapsedMs(): Long = (System.nanoTime() - startedAt) / 1_000_000
+
+        var attempt = 0
+        var lastError = ""
+        while (attempt <= retries) {
+            attempt++
+            // 每次尝试都必须落在剩余预算内。除以 2 是因为单次尝试会先 connect 再 read，
+            // 两者各自计时且各自取这个上限，所以「一次尝试」最坏占用 2 倍。
+            val remainingMs = budgetMs - elapsedMs()
+            val attemptMs = minOf(timeoutMs, (remainingMs / 2).coerceAtLeast(1L))
+            val result = request(url, method, body, headers, attemptMs, maxBytes, overflow, isActive)
+            if (result.ok) return result
+            if (result.status in 400..499) return result
+            lastError = result.error
+            val leftAfter = budgetMs - elapsedMs()
+            if (attempt <= retries && leftAfter >= MIN_RETRY_BUDGET_MS) {
+                Diag.log("http: 第 $attempt 次失败（${result.error.take(60)}），剩余 ${leftAfter}ms 预算，重试")
+            } else {
+                break
+            }
+        }
+        return Raw(status = -1, error = lastError.ifEmpty { "请求失败" })
+    }
+
+    /** 响应体超限时的处理方式。 */
+    private enum class Overflow {
+        /** 截断到上限继续返回（文本用：让 JSON 解析报格式错，便于定位是谁返回了巨物）。 */
+        TRUNCATE,
+
+        /** 直接放弃（二进制用：半张封面没有意义，让候选列表继续往后替补）。 */
+        ABANDON,
+    }
+
+    /** 内部请求结果。不对外暴露，只为让二进制与文本共用同一条预算/重试链路。 */
+    private class Raw(
+        val status: Int,
+        val body: ByteArray = ByteArray(0),
+        val error: String = "",
+        val oversize: Boolean = false,
+    ) {
+        val ok: Boolean get() = error.isEmpty() && status in 200..299
+
+        fun text(): String = body.toString(Charsets.UTF_8)
+    }
+
+    /** 折成对外的 [Response]：映射与改动前 `get` / `post*` 的行为一致。 */
+    private fun Raw.toResponse(): Response =
+        if (ok) {
+            Response(status, text())
+        } else {
+            Response(status, "", error.ifEmpty { "请求失败" })
+        }
+
+    /** 单次 HTTP 请求（一次尝试，不重试）。超时由 [requestWithBudget] 算好传入。 */
     private fun request(
         fullUrl: String,
+        method: String,
+        postBody: ByteArray?,
         headers: Map<String, String>,
         timeoutMs: Long,
-        postBody: String?,
-    ): Response =
-        // 所有 JSON 请求都从这里出去，闸门放这儿就能保证全局并发不超过上限
-        NetGate.run {
+        maxBytes: Int,
+        overflow: Overflow,
+        isActive: () -> Boolean,
+    ): Raw =
+        // 所有请求都从这里出去，闸门放这儿就能保证全局并发不超过上限；
+        // 判据也一并交给闸门，排队期间被取消就立刻放弃许可而不是白跑一次请求。
+        NetGate.run(isActive) {
             var connection: HttpURLConnection? = null
             try {
                 connection = URI.create(fullUrl).toURL().openConnection() as HttpURLConnection
-                connection.requestMethod = if (postBody == null) "GET" else "POST"
+                connection.requestMethod = method
                 connection.connectTimeout = timeoutMs.toInt()
                 connection.readTimeout = timeoutMs.toInt()
                 connection.instanceFollowRedirects = true
@@ -170,21 +298,28 @@ object Http {
                 headers.forEach { (k, v) -> connection.setRequestProperty(k, v) }
 
                 if (postBody != null) {
-                    val bytes = postBody.toByteArray(Charsets.UTF_8)
                     connection.doOutput = true
-                    connection.setRequestProperty("Content-Length", bytes.size.toString())
-                    connection.outputStream.use { it.write(bytes) }
+                    connection.setRequestProperty("Content-Length", postBody.size.toString())
+                    connection.outputStream.use { it.write(postBody) }
                 }
 
                 val status = connection.responseCode
                 if (status in 200..299) {
-                    val body = readBounded(connection)
-                    Response(status, body)
+                    val read = readBounded(connection, maxBytes, overflow)
+                    if (read == null) {
+                        // 只有 ABANDON 会返回 null：交给调用方记一条带 URL 的日志
+                        Raw(status, error = "响应超过 ${maxBytes / 1024 / 1024}MB", oversize = true)
+                    } else {
+                        Raw(status, read)
+                    }
                 } else {
-                    Response(status, "", "源返回 HTTP $status")
+                    Raw(status, error = "源返回 HTTP $status")
                 }
+            } catch (cancel: CancellationException) {
+                // 闸门拒绝许可 / 线程被中断导致的取消不能当成普通网络错误吞掉
+                throw cancel
             } catch (t: Throwable) {
-                Response(-1, "", describe(t))
+                Raw(-1, error = describe(t))
             } finally {
                 try {
                     connection?.disconnect()
@@ -199,66 +334,52 @@ object Http {
      *
      * 不设上限时，一个异常或被劫持的响应可以让 `readText()` 一直读到内存耗尽；
      * 音源接口返回的是几百 KB 以内的 JSON，8MB 已远超正常用量。
-     * 超限即截断返回（JSON 解析会失败并记为「响应格式异常」），
-     * 不做无限读取。
+     * 超过上限时按 [overflow] 处理：
+     * - [Overflow.TRUNCATE]（文本）：截断返回，JSON 解析会失败并记为「响应格式异常」；
+     * - [Overflow.ABANDON]（二进制）：返回 null，由调用方放弃这次下载。
      */
-    private fun readBounded(connection: HttpURLConnection): String {
-        val limit = MAX_RESPONSE_BYTES
-        val out = java.io.ByteArrayOutputStream(minOf(64 * 1024, limit))
+    private fun readBounded(
+        connection: HttpURLConnection,
+        maxBytes: Int,
+        overflow: Overflow,
+    ): ByteArray? {
+        val out = java.io.ByteArrayOutputStream(minOf(64 * 1024, maxBytes))
         connection.inputStream.use { input ->
             val buf = ByteArray(16 * 1024)
             var total = 0
             while (true) {
                 val n = input.read(buf)
                 if (n < 0) break
-                val room = limit - total
+                val room = maxBytes - total
                 if (room <= 0) {
-                    Diag.log("http: 响应超过 ${limit / 1024}KB，已截断")
+                    if (overflow == Overflow.ABANDON) return null
+                    Diag.log("http: 响应超过 ${maxBytes / 1024}KB，已截断")
                     break
                 }
                 val take = minOf(n, room)
                 out.write(buf, 0, take)
                 total += take
                 if (take < n) {
-                    Diag.log("http: 响应超过 ${limit / 1024}KB，已截断")
+                    if (overflow == Overflow.ABANDON) return null
+                    Diag.log("http: 响应超过 ${maxBytes / 1024}KB，已截断")
                     break
                 }
             }
         }
-        return out.toString(Charsets.UTF_8.name())
+        return out.toByteArray()
     }
 
     /** 响应体上限：8MB。 */
     private const val MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
-    /** 封面（二进制）响应上限：16MB。图片远小于这个数量级。 */
-    private const val MAX_IMAGE_BYTES = 16 * 1024 * 1024
-
     /**
-     * 读取二进制响应体，**限制总字节数**。
+     * 封面（二进制）响应上限：8MB。
      *
-     * 与 [readBounded] 同一个理由：封面的 URL 来自第三方音源，长度完全由对方决定。
-     * 不设上限时一个异常响应就能耗尽内存（`readBytes()` 会按声明的长度直接分配）。
-     * 超限直接放弃这次下载 —— 半张图没有意义，让候选列表继续往后替补。
+     * 原值 16MB 是给「超高清无损封面」留的余量，但实测各源最大也就 1200~2000px 的
+     * JPEG（200~600KB），16MB 只会让一个异常响应把一次性缓冲区撑到十几 MB。
+     * 封面页一次要下 20~30 张，单张上限翻倍就是几十 MB 的峰值差异，降到 8MB。
      */
-    private fun readBoundedBytes(
-        connection: HttpURLConnection,
-        url: String,
-    ): ByteArray? =
-        connection.inputStream.use { input ->
-            val out = java.io.ByteArrayOutputStream(64 * 1024)
-            val buf = ByteArray(16 * 1024)
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                out.write(buf, 0, n)
-                if (out.size() > MAX_IMAGE_BYTES) {
-                    Diag.log("http: 响应超过 ${MAX_IMAGE_BYTES / 1024 / 1024}MB，放弃 ${url.take(96)}")
-                    return@use null
-                }
-            }
-            out.toByteArray()
-        }
+    private const val MAX_IMAGE_BYTES = 8 * 1024 * 1024
 
     /**
      * 错误分类。

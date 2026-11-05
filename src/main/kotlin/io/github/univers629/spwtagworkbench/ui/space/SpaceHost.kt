@@ -27,6 +27,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -99,24 +101,24 @@ fun SpaceCanvas() {
         SpaceRouter.finish()
     }
 
-    val p = SpaceRouter.progress
-
     // 桌面：始终存在。专题页在它之上生长。返回后空间关系仍然成立。
-    val deskAlpha =
-        when {
-            transit == null -> if (page == SpacePage.Desk) 1f else 0f
-            transit.to == SpacePage.Desk -> p
-            transit.from == SpacePage.Desk -> 1f - p
-            else -> 0f
-        }
-
+    //
+    // **进度只在图形层里读**（见下方 graphicsLayer）：`SpaceRouter.progress`
+    // 由切换动画逐帧写，在组合阶段读它会让整块画布（含所有页面）帧帧重组。
     Box(Modifier.fillMaxSize()) {
         Box(
             modifier =
                 Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        alpha = deskAlpha
+                        val p = SpaceRouter.progress
+                        alpha =
+                            when {
+                                transit == null -> if (page == SpacePage.Desk) 1f else 0f
+                                transit.to == SpacePage.Desk -> p
+                                transit.from == SpacePage.Desk -> 1f - p
+                                else -> 0f
+                            }
                         // 桌面在专题页生长时轻微收缩并下沉，强化空间纵深
                         val pull =
                             if (transit == null) {
@@ -143,16 +145,10 @@ fun SpaceCanvas() {
             }
 
         detailPages.distinct().forEach { target ->
-            val alpha =
-                when {
-                    transit == null -> 1f
-                    target == transit.to -> p
-                    target == transit.from -> 1f - p
-                    else -> 0f
-                }
             // 切换期间保持两端页面组合（alpha 归零而非卸载）：
             // 卸载再挂载会重跑 LaunchedEffect，导致频谱/检索被重复触发。
-            if (transit == null && alpha <= 0.001f) return@forEach
+            // 显隐用的 alpha 全部挪进 graphicsLayer：静止时列表里只有当前页，
+            // 不必再为「要不要跳过」在组合阶段读动画进度。
 
             // 上一页在切换中不再响应交互，避免误触
             val interactive = transit == null || target == transit.to
@@ -162,6 +158,7 @@ fun SpaceCanvas() {
                     Modifier
                         .fillMaxSize()
                         .graphicsLayer {
+                            val p = SpaceRouter.progress
                             if (transit == null) {
                                 this.alpha = 1f
                             } else {
@@ -284,11 +281,18 @@ internal fun DetailScaffold(
      * 否则在该区域居中显示 [subtitle] 文本。
      */
     progress: Float? = null,
+    /**
+     * 进度条槽位：给了就由槽位自己读进度并绘制，优先于 [progress]。
+     *
+     * 存在的意义是**收窄重组范围**：进度源（例如歌词页的多源搜索状态）
+     * 在一次检索里会被反复改写，若在页面根算出 Float 再传进来，
+     * 每写一次整页都要重组。槽位里的读取只影响槽位自己的重组范围。
+     */
+    progressSlot: (@Composable () -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val pal = Salt
-    val meta = Repo.focused()
 
     Box(
         modifier =
@@ -322,26 +326,21 @@ internal fun DetailScaffold(
                 Spacer(Modifier.width(12.dp))
                 // 中间槽位占满「返回键」与「右侧按钮」之间的全部空间，两端各留一点呼吸位。
                 // 进度条铺满该区域；没有进度时退回 subtitle 文本。源标签统计已不再显示。
-                if (progress != null) {
+                if (progressSlot != null) {
+                    // 由槽位自己读状态、自己画条：顶栏其余部分不建立进度依赖
                     Box(
                         modifier =
                             Modifier
                                 .weight(1f)
-                                .padding(horizontal = 6.dp)
-                                .height(4.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(pal.border),
-                        contentAlignment = Alignment.CenterStart,
+                                .padding(horizontal = 6.dp),
                     ) {
-                        Box(
-                            modifier =
-                                Modifier
-                                    .fillMaxHeight()
-                                    .fillMaxWidth(progress.coerceIn(0f, 1f))
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(pal.accent),
-                        )
+                        progressSlot()
                     }
+                } else if (progress != null) {
+                    TopProgressBar(
+                        progress = progress,
+                        modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
+                    )
                 } else if (!subtitle.isNullOrBlank()) {
                     Box(
                         modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
@@ -390,6 +389,38 @@ internal fun DetailScaffold(
 }
 
 /**
+ * 专题页顶栏中部的细进度条。
+ *
+ * 单独成函数是为了让「读进度」的动作留在调用方：页面可以把它包进自己的小槽位，
+ * 只让这几 dp 高的一条随进度重组，而不是整页。
+ */
+@Composable
+internal fun TopProgressBar(
+    progress: Float,
+    modifier: Modifier = Modifier,
+) {
+    val pal = Salt
+    Box(
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(pal.border),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(progress.coerceIn(0f, 1f))
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(pal.accent),
+        )
+    }
+}
+
+/**
  * 共享元素包装。
  *
  * 位移量 t：1 = 完全位于另一处（另一页 / 侧栏锚点卡片），0 = 完全归位到本处自然位置。
@@ -405,44 +436,53 @@ internal fun SharedHero(
 ) {
     var natural by remember { mutableStateOf(Rect.Zero) }
     val transit = SpaceRouter.transit
-    val p = SpaceRouter.progress
-    val shell = ShellState
-    val shellAnimating = shell.open && shell.progress < 0.999f
+    // **外壳展开进度不要在组合阶段读**：动画逐帧写 `ShellState.progress`，
+    // 直接读它会让每个共享元素每帧重组一次。这里只用 derivedStateOf 取
+    // 「是否正处在展开 / 收起动画中」这个布尔量（只在翻转时通知），
+    // 逐帧的进度留到下方 graphicsLayer 里读。
+    val shellAnimating by remember {
+        derivedStateOf { ShellState.open && ShellState.progress < 0.999f }
+    }
 
     // 外壳展开 / 收起：桌面上的共享元素从侧栏锚点卡片里那一份长出来
     val shellOrigin = if (shellAnimating) SpaceMetrics.anchorPart(key) else null
 
-    val t: Float
-    val origin: Rect?
-    if (shellAnimating) {
-        t = 1f - shell.progress
-        origin = shellOrigin
-    } else {
-        t =
-            when {
-                transit == null -> 0f
-                page == transit.to -> 1f - p
-                page == transit.from -> p
-                else -> 0f
-            }
-        origin =
+    // 起点矩形按切换关系取；t 在绘制阶段算（见 graphicsLayer）。
+    val origin: Rect? =
+        if (shellAnimating) {
+            shellOrigin
+        } else {
             when {
                 transit == null -> null
                 page == transit.to -> SpaceMetrics.shared(transit.from, key)
                 page == transit.from -> SpaceMetrics.shared(transit.to, key)
                 else -> null
             }
-    }
+        }
 
     // 页面切换期间由专题页那一份承载运动，桌面上的这一份让位，避免重影
     val hidden = transit != null && page == SpacePage.Desk && !shellAnimating
 
-    if (key == SharedKey.Cover && transit != null) {
-        io.github.univers629.spwtagworkbench.core.Diag.logOnce(
-            "hero-anim-${page.name}-${transit.to.name}",
-            "hero: $page 动画 t=" + String.format(java.util.Locale.ROOT, "%.2f", t) +
-                " origin=" + origin + " natural=" + natural,
-        )
+    // 诊断日志放进 SideEffect：这里的读取不为组合建立依赖（日志不需要驱动重组），
+    // 否则一次切换会让共享元素每帧重组。
+    SideEffect {
+        if (key == SharedKey.Cover && transit != null) {
+            val t =
+                if (shellAnimating) {
+                    1f - ShellState.progress
+                } else {
+                    when {
+                        page == transit.to -> 1f - SpaceRouter.progress
+                        page == transit.from -> SpaceRouter.progress
+                        else -> 0f
+                    }
+                }
+            io.github.univers629.spwtagworkbench.core.Diag.logOnce(
+                "hero-anim-${page.name}-${transit.to.name}",
+                "hero: $page 动画 t=" + String.format(java.util.Locale.ROOT, "%.2f", t) +
+                    " origin=" + origin + " natural=" + natural,
+            )
+        }
     }
 
     Box(
@@ -458,6 +498,18 @@ internal fun SharedHero(
                         )
                     }
                 }.graphicsLayer {
+                    // 进度在这里读：绘制阶段读只会重跑图形层，不会重启组合。
+                    val t =
+                        if (shellAnimating) {
+                            1f - ShellState.progress
+                        } else {
+                            when {
+                                transit == null -> 0f
+                                page == transit.to -> 1f - SpaceRouter.progress
+                                page == transit.from -> SpaceRouter.progress
+                                else -> 0f
+                            }
+                        }
                     alpha = if (hidden) 0f else 1f
                     if (origin != null && natural.width > 1f && natural.height > 1f && t > 0f) {
                         val sx = origin.width / natural.width

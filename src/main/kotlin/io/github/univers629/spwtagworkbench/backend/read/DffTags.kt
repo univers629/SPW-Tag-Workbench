@@ -55,10 +55,11 @@ object DffTags {
         walkChunks(raf, 16L, formEnd) { id, dataOffset, dataSize ->
             if (id == ID3_ID && tagBytes == null) {
                 // 只读标签块本身（通常几十 KB）
-                tagBytes = readFully(raf, dataOffset, dataSize.toInt())
+                tagBytes = readChunkBytes(raf, dataOffset, dataSize, "ID3 ")
             }
             if (id == "PROP" && tagBytes == null) {
-                val prop = readFully(raf, dataOffset, dataSize.toInt())
+                // PROP 可能被伪造出天文数字长度：先按上限拦下，避免一次分配几个 GB
+                val prop = readChunkBytes(raf, dataOffset, dataSize, "PROP")
                 if (prop != null) {
                     val inner = parseProp(prop)?.firstOrNull { it.id == ID3_ID }
                     if (inner != null) tagBytes = inner.data
@@ -68,35 +69,46 @@ object DffTags {
         return tagBytes?.let { Id3v2.readAt(it, 0) }
     }
 
+    /** 需要整个读进内存的块大小上限（`ID3 ` / `PROP` 正常只有几十字节到几十 KB）。 */
+    private const val MAX_CHUNK_BYTES = 16L * 1024 * 1024
+
+    /** 读一个块的负载；超过上限或有符号溢出时抛错（宁可拒绝，也不做巨额分配）。 */
+    private fun readChunkBytes(
+        raf: RandomAccessFile,
+        offset: Long,
+        size: Long,
+        label: String,
+    ): ByteArray? {
+        if (size < 0 || size > MAX_CHUNK_BYTES || size > Int.MAX_VALUE) {
+            throw IllegalStateException("DFF $label 块长度异常（$size 字节），已拒绝读取")
+        }
+        return readFully(raf, offset, size.toInt())
+    }
+
     /**
-     * 以流式方式重建整个文件：转发其余块、重建 `FRM8` 与 `PROP` 长度，末尾追加新的
-     * 根层 `ID3 `。
+     * 以流式方式把 [source] 重建成 [target]：转发其余块、重建 `FRM8` 与 `PROP` 长度，
+     * 末尾追加新的根层 `ID3 `。
      *
-     * **必须写到独立临时文件再替换**：源与目标不能是同一个文件 ——
-     * 就地重写需要先 `setLength(0)`，而那时源数据已被截断，后续块拷贝会读到空。
-     * 只有 `ID3 ` 与 `PROP` 读进内存，`DSD`（音频）等大块用固定缓冲拷贝，
-     * 因此内存占用与文件总大小无关。
+     * **输出目标由调用方给出**（`AudioTagWriter` 传自己的临时副本，写完由它统一
+     * fsync + 替换原文件），这里不创建、不替换任何文件 —— 早先的实现在这里再
+     * `createTempFile` 重建整份文件并 `renameTo` 覆盖，与调用方已复制的那份等大副本
+     * 叠加，4GB DFF 的磁盘峰值 ≈ 12GB。
+     *
+     * **源与目标不能是同一个文件**：就地重写需要先 `setLength(0)`，而那时源数据
+     * 已被截断，后续块拷贝会读到空。只有 `ID3 ` 与 `PROP` 读进内存，`DSD`（音频）
+     * 等大块用固定缓冲拷贝，因此内存占用与文件总大小无关。
      *
      * @return 新文件的总字节数
      */
-    fun write(
-        file: File,
+    fun writeInto(
+        source: File,
+        target: File,
         tagBytes: ByteArray,
     ): Long {
-        val parent = file.absoluteFile.parentFile ?: throw IllegalStateException("DFF 文件没有父目录")
-        val temp = File.createTempFile(".${file.name}.dff-write-", ".tmp", parent)
-        try {
-            val newSize = buildInto(file, temp, tagBytes)
-            if (!temp.renameTo(file)) {
-                // renameTo 在目标存在时可能失败：退回「删除后改名」
-                if (!file.delete() || !temp.renameTo(file)) {
-                    throw IllegalStateException("DFF 写入后替换原文件失败")
-                }
-            }
-            return newSize
-        } finally {
-            if (temp.exists()) temp.delete()
+        if (source.absoluteFile == target.absoluteFile) {
+            throw IllegalStateException("DFF 重建的输出目标不能是源文件本身")
         }
+        return buildInto(source, target, tagBytes)
     }
 
     private fun buildInto(
@@ -119,8 +131,14 @@ object DffTags {
 
             // 收集块清单（只记偏移与长度，不读负载）
             val plan = mutableListOf<ChunkPlan>()
-            walkChunks(raf, 16L, formEnd) { id, offset, size ->
-                plan += ChunkPlan(id, offset, size)
+            val walk =
+                walkChunks(raf, 16L, formEnd) { id, offset, size ->
+                    plan += ChunkPlan(id, offset, size)
+                }
+            // 块链必须**完整覆盖** [16, formEnd)。块链中段一旦损坏，旧实现会就地停下、
+            // 把后面的块当成不存在并返回成功 —— 重建出来的文件少了一截音频。
+            if (!walk.complete || !coversForm(plan, 16L, formEnd)) {
+                throw IllegalStateException("DFF 块链不完整，未写入")
             }
 
             RandomAccessFile(target, "rw").use { out ->
@@ -135,8 +153,8 @@ object DffTags {
                     when (chunk.id) {
                         ID3_ID -> Unit // 旧标签丢弃，最后统一追加
                         "PROP" -> {
-                            // PROP 需重写内部长度：读进内存（通常几百字节）
-                            val data = readFully(raf, chunk.offset, chunk.size.toInt())
+                            // PROP 需重写内部长度：读进内存（通常几百字节，上限见 MAX_CHUNK_BYTES）
+                            val data = readChunkBytes(raf, chunk.offset, chunk.size, "PROP")
                                 ?: throw IllegalStateException("DFF 块结构异常")
                             val stripped = stripId3FromProp(data)
                             writeChunkTo(out, "PROP", stripped)
@@ -189,28 +207,64 @@ object DffTags {
     private const val COPY_BUFFER = 1 shl 20
 
     /**
+     * 块链遍历结果。
+     *
+     * @param complete 是否完整走到 [until]（允许 1 字节的末尾对齐差）
+     * @param end 遍历停止的位置（最后一块的结束偏移，含补位字节）
+     */
+    private class Walk(
+        val complete: Boolean,
+        val end: Long,
+    )
+
+    /**
      * 遍历块链，对每个块回调 `(id, 负载偏移, 负载长度)`；不读负载。
      *
      * 遍历期间 [raf] 的读取位置会被移动，调用方若需读负载应自行 `seek`。
+     *
+     * 中途遇到坏块会**停下并如实返回**（[Walk.complete] = false），
+     * 调用方据此拒绝写入 —— 旧实现停下后仍当作完整块链继续重建。
      */
     private fun walkChunks(
         raf: RandomAccessFile,
         from: Long,
         until: Long,
         onChunk: (id: String, dataOffset: Long, dataSize: Long) -> Unit,
-    ) {
+    ): Walk {
         var p = from
         while (p + CHUNK_HEADER <= until) {
             raf.seek(p)
             val header = ByteArray(CHUNK_HEADER)
-            if (raf.read(header, 0, CHUNK_HEADER) < CHUNK_HEADER) return
+            if (raf.read(header, 0, CHUNK_HEADER) < CHUNK_HEADER) return Walk(false, p)
             val id = String(header, 0, 4, Charsets.ISO_8859_1)
-            if (!id.matches(CHUNK_ID)) return
+            if (!id.matches(CHUNK_ID)) return Walk(false, p)
             val size = be64(header, 4)
-            if (size < 0 || p + CHUNK_HEADER + size > until) return
+            if (size < 0 || p + CHUNK_HEADER + size > until) return Walk(false, p)
             onChunk(id, p + CHUNK_HEADER, size)
             p += CHUNK_HEADER + size + (size % 2L)
         }
+        return Walk(p >= until - 1, p)
+    }
+
+    /**
+     * 块清单是否完整覆盖 [from, until)：首块紧接表单头、块与块首尾相接、
+     * 最后一块正好到达表单末尾。
+     *
+     * 允许 1 字节的差：奇数长度的表单末尾可能多一个补位字节。
+     */
+    private fun coversForm(
+        plan: List<ChunkPlan>,
+        from: Long,
+        until: Long,
+    ): Boolean {
+        if (plan.isEmpty()) return from in (until - 1)..(until + 1)
+        var cursor = from
+        for (chunk in plan) {
+            val start = chunk.offset - CHUNK_HEADER
+            if (start < cursor - 1 || start > cursor + 1) return false
+            cursor = start + CHUNK_HEADER + chunk.size + (chunk.size % 2L)
+        }
+        return cursor >= until - 1 && cursor <= until + 1
     }
 
     private val CHUNK_ID = Regex("^[ -~]{4}$")

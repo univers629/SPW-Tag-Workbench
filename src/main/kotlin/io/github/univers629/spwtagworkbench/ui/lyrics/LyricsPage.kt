@@ -25,14 +25,18 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
@@ -61,6 +65,9 @@ import io.github.univers629.spwtagworkbench.router.SpacePage
 import io.github.univers629.spwtagworkbench.ui.icons.IconChevronDown
 import io.github.univers629.spwtagworkbench.ui.space.DetailScaffold
 import io.github.univers629.spwtagworkbench.ui.space.SharedHero
+import io.github.univers629.spwtagworkbench.ui.space.TopProgressBar
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 
 /**
  * 歌词匹配页。
@@ -73,6 +80,11 @@ fun LyricsPage(interactive: Boolean) {
     val palette = Salt
     val lines = Repo.editedLines.ifEmpty { Repo.lines }
 
+    // 编辑框的待提交缓冲：按曲目一份。放在页面层而不是编辑框里，
+    // 是为了「写入草稿」时能先把还没去抖落盘的那一笔 flush 掉。
+    val editKey = Repo.focused().key
+    val lyricEdit = remember(editKey) { LyricEditBuffer(editKey) }
+
     LaunchedEffect(Repo.focused().key) {
         if (Repo.focused().path.isNotBlank()) Repo.searchLyrics()
     }
@@ -81,7 +93,9 @@ fun LyricsPage(interactive: Boolean) {
         page = SpacePage.Lyrics,
         label = L10n.t("lyrics.title"),
         interactive = interactive,
-        progress = sourceDoneFraction(Repo.lyricSourceStates()),
+        // 进度交给槽位自己读源状态：页面根不再建立「搜索进行中」的依赖，
+        // 一次检索里源状态被反复改写时，只有顶栏这一条会重组。
+        progressSlot = { SourceProgressSlot() },
         actions = {
             TapChip(
                 label = if (Repo.lyricMatch is LyricMatch.Searching) L10n.t("lyrics.searching") else L10n.t("lyrics.searchAgain"),
@@ -90,7 +104,11 @@ fun LyricsPage(interactive: Boolean) {
             )
             TapChip(
                 label = L10n.t("action.writeDraft"),
-                onClick = { Repo.saveLyricsToDraft() },
+                onClick = {
+                    // 保存前强制 flush：去抖窗口里的最后一个字也进草稿
+                    lyricEdit.flush()
+                    Repo.saveLyricsToDraft()
+                },
                 enabled = interactive && lines.isNotEmpty() && Repo.focused().hasFile,
             )
         },
@@ -157,7 +175,7 @@ fun LyricsPage(interactive: Boolean) {
                                 modifier = Modifier.fillMaxSize(),
                             )
                         } else {
-                            SourceTextEditor(Modifier.fillMaxSize())
+                            SourceTextEditor(Modifier.fillMaxSize(), lyricEdit)
                         }
                     }
                 }
@@ -165,6 +183,28 @@ fun LyricsPage(interactive: Boolean) {
         }
     }
 }
+
+/**
+ * 顶栏进度槽位：**自己读源状态、自己画条**。
+ *
+ * 一次多源检索里 `Repo.lyricMatch` 会被反复改写（搜索中 → 逐源回填 → 完成），
+ * 如果像原来那样在页面根算 `sourceDoneFraction(...)`，每写一次整页
+ * （候选列表 + 编辑框）都要重组一遍。这里把读取收进槽位，
+ * 再用 `derivedStateOf` 只暴露「已完成源数 / 总源数」这一个比例：
+ * 比例没变就不通知，顶栏这几 dp 也不会重画。
+ */
+@Composable
+private fun SourceProgressSlot() {
+    val fraction by remember { derivedStateOf { sourceDoneFraction(Repo.lyricSourceStates()) } }
+    val value = fraction ?: return
+    TopProgressBar(value)
+}
+
+/** 摊平后的候选行：逐字标记在摊平时算一次，行内不再回查 [Repo]。 */
+private data class CandidateRowData(
+    val item: GroupedCandidate,
+    val wordSynced: Boolean,
+)
 
 @Composable
 private fun LyricCandidateList(interactive: Boolean) {
@@ -191,9 +231,26 @@ private fun LyricCandidateList(interactive: Boolean) {
             val groups = state.groups
             // 不再按源分组：五个源摊平成一张表，同匹配等级内逐字优先。
             // 每行副标题已带源名，摊平不损失信息；组间顺序（源权重）留作第三层 tie-break。
+            //
+            // **摊平只在结果集或逐字确认集变化时重做**：逐字粒度是补取回来的，
+            // 每到一批都会改确认集（这确实要重排，逐字优先是排序键之一），
+            // 但滚动、悬停、页面动画这些无关重组不该把整张表再摊一遍。
+            // 逐字标记也在这里算进行数据，行内不再每条回查一次 Repo。
+            val confirmed = Repo.wordSyncedCandidates
             val rows =
-                flattenLyricCandidates(groups) {
-                    Repo.isWordSyncedCandidate(it.candidate.sourceId, it.candidate.remoteId)
+                remember(groups, confirmed) {
+                    flattenLyricCandidates(groups) {
+                        Repo.isWordSyncedCandidate(it.candidate.sourceId, it.candidate.remoteId)
+                    }.map { item ->
+                        CandidateRowData(
+                            item = item,
+                            wordSynced =
+                                Repo.isWordSyncedCandidate(
+                                    item.candidate.sourceId,
+                                    item.candidate.remoteId,
+                                ),
+                        )
+                    }
                 }
             if (rows.isEmpty()) {
                 EmptyState(
@@ -222,12 +279,12 @@ private fun LyricCandidateList(interactive: Boolean) {
                     // 上限已在数据层截断（Aggregator.MAX_PER_SOURCE，按源），这里不再重复 take
                     items(
                         items = rows,
-                        key = { "${it.candidate.sourceId}-${it.candidate.remoteId}" },
-                    ) { item ->
+                        key = { "${it.item.candidate.sourceId}-${it.item.candidate.remoteId}" },
+                    ) { row ->
                         CandidateRow(
-                            item = item,
+                            row = row,
                             interactive = interactive,
-                            onClick = { Repo.chooseGroupedLyrics(item.candidate.sourceId, item.candidate) },
+                            onClick = { Repo.chooseGroupedLyrics(row.item.candidate.sourceId, row.item.candidate) },
                         )
                     }
                 }
@@ -238,11 +295,12 @@ private fun LyricCandidateList(interactive: Boolean) {
 
 @Composable
 private fun CandidateRow(
-    item: GroupedCandidate,
+    row: CandidateRowData,
     interactive: Boolean,
     onClick: () -> Unit,
 ) {
     val palette = Salt
+    val item = row.item
     val duration = item.candidate.durationMs
     // 与曲库列表（LibraryPanel.LibraryRow）保持同一套视觉：
     // 圆角 9dp、行间 1dp、选中用 selected 底色、两行文本（标题 + 副标题）。
@@ -283,8 +341,9 @@ private fun CandidateRow(
             )
         }
 
-        // 「逐字」：已确认才显示，未确认的候选不加标记
-        if (Repo.isWordSyncedCandidate(item.candidate.sourceId, item.candidate.remoteId)) {
+        // 「逐字」：已确认才显示，未确认的候选不加标记。
+        // 判定结果随摊平数据一起带下来（row.wordSynced），行内不再回查 Repo。
+        if (row.wordSynced) {
             Spacer(Modifier.width(8.dp))
             Txt(
                 text = L10n.t("lyrics.wordSynced"),
@@ -318,23 +377,43 @@ private fun CandidateRow(
  * 草稿是「等待写盘的内容」，而 `lyricText` 是「按当前设置渲染出来的显示内容」。
  * 之前先读草稿，导致轨道一过滤就把中间结果钉在草稿里，
  * 之后再怎么改设置界面都读那份旧草稿——看起来就是「点了没反应」。
+ *
+ * **写回是去抖的**：原来每个按键都调一次 `Repo.updateLyricText`，
+ * 那一次调用会连改 `lyricBase` / `lyricText` / 草稿版本号三处全局状态，
+ * 一次按键就引发整页（含候选列表）重组。现在按键只改本地缓冲，
+ * 停手 [LYRIC_EDIT_DEBOUNCE_MS] 毫秒后才写一次；失焦、切页、写草稿前强制 flush。
  */
 @Composable
-private fun SourceTextEditor(modifier: Modifier) {
+private fun SourceTextEditor(
+    modifier: Modifier,
+    edit: LyricEditBuffer,
+) {
     val palette = Salt
-    val key = Repo.focused().key
     // 单一真相：Repo.lyricText（由 renderLyrics 从基准算出）
     val current = Repo.lyricText
 
-    // 用户正在输入时才用本地缓冲，避免每个按键都触发整段重算。
     // 外部改动（切格式 / 调偏移 / 切轨道 / 换歌）必须覆盖本地缓冲，
     // 否则编辑过的内容会一直盖住新算出的文本——这正是「点了设置没反应」的原因。
-    var editing by remember(key) { mutableStateOf<String?>(null) }
-    LaunchedEffect(current) {
-        // current 变了说明是外部改动，丢弃本地缓冲
-        if (editing != null && editing != current) editing = null
+    LaunchedEffect(current) { edit.externalChanged(current) }
+
+    // 去抖：`collectLatest` 在每次按键时取消上一轮 delay，等价于 debounce，
+    // 又不用 FlowPreview 的 debounce 操作符。
+    LaunchedEffect(edit) {
+        snapshotFlow { edit.pending }
+            .collectLatest { value ->
+                if (value == null) return@collectLatest
+                delay(LYRIC_EDIT_DEBOUNCE_MS)
+                edit.flush()
+            }
     }
-    val text = editing ?: current
+
+    // 切页 / 切歌会卸载本子树：卸载前把还没去抖出去的那一笔落进 Repo。
+    // 缓冲自己会挡住「已经切歌」与「外部文本已变」两种情况，不会写错曲目。
+    DisposableEffect(edit) {
+        onDispose { edit.flush() }
+    }
+
+    val text = edit.pending ?: current
 
     Box(
         modifier =
@@ -347,11 +426,14 @@ private fun SourceTextEditor(modifier: Modifier) {
         BasicTextField(
             value = text,
             onValueChange = { value ->
-                // 编辑即改基准内容：基准变了，其余设置照常叠加
-                editing = value
-                if (key.isNotEmpty()) Repo.updateLyricText(value)
+                // 只动本地缓冲：基准内容等去抖到点再一起改
+                edit.type(value)
             },
-            modifier = Modifier.fillMaxSize(),
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    // 失焦是「用户以为写完了」的信号：立即 flush，不等去抖
+                    .onFocusChanged { state -> if (!state.isFocused) edit.flush() },
             textStyle =
                 TextStyle(
                     color = palette.text,
@@ -376,6 +458,58 @@ private fun SourceTextEditor(modifier: Modifier) {
         )
     }
 }
+
+/**
+ * 打轴之外的一笔歌词编辑缓冲（按曲目一份，由页面持有）。
+ *
+ * 只做三件事：暂存按键、去抖后写回、外部改动优先。
+ */
+private class LyricEditBuffer(
+    /** 这份缓冲归属的曲目 key；写回时校验，避免旧歌的文本落进新歌的草稿。 */
+    private val ownerKey: String,
+) {
+    /** 用户正在编辑的文本；null 表示没有本地改动，显示 [Repo.lyricText]。 */
+    var pending by mutableStateOf<String?>(null)
+        private set
+
+    /** 这份缓冲最后一次观察到的 `Repo.lyricText`；null 表示还没观察过。 */
+    private var external: String? = null
+
+    fun type(value: String) {
+        pending = value
+    }
+
+    /** Repo 侧文本变了：记下新值；有本地改动就作废（外部改动优先）。 */
+    fun externalChanged(current: String) {
+        external = current
+        val value = pending ?: return
+        if (value != current) pending = null
+    }
+
+    /**
+     * 把缓冲写回 Repo。重复调用幂等。
+     *
+     * 两道门槛都是为了「写对地方」：
+     * - 曲目已经切走：`updateLyricText` 写的是**当前聚焦曲目**的草稿，
+     *   此时写旧文本等于把 A 歌的歌词录进 B 歌；
+     * - Repo 的文本在观察之后又被改过（清空 / 重新解析）：外部改动优先。
+     */
+    fun flush() {
+        val value = pending ?: return
+        val current = Repo.lyricText
+        val seen = external
+        if (ownerKey.isEmpty() || Repo.focused().key != ownerKey || (seen != null && current != seen)) {
+            pending = null
+            return
+        }
+        external = value
+        if (value == current) return
+        Repo.updateLyricText(value)
+    }
+}
+
+/** 歌词编辑去抖窗口（毫秒）：停手这么久才写一次 Repo。 */
+private const val LYRIC_EDIT_DEBOUNCE_MS = 150L
 
 /**
  * 歌词设置区：候选列表下方的圆角卡片。

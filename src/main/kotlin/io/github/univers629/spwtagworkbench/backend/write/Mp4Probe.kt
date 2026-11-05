@@ -3,6 +3,7 @@
 
 package io.github.univers629.spwtagworkbench.backend.write
 
+import io.github.univers629.spwtagworkbench.core.Diag
 import io.github.univers629.spwtagworkbench.core.i18n.L10n
 import java.io.File
 import java.io.RandomAccessFile
@@ -67,12 +68,15 @@ object Mp4Probe {
     /**
      * 检查文件能否安全写入。
      *
-     * @return 非 MP4 或结构正常时返回 null
+     * @return 非 MP4 或结构正常时返回 null；探测**过程本身**出错时也返回
+     *   [Broken] —— 那是「没验成」，不是「验过了没问题」
      */
-    fun inspect(file: File): Issue? =
-        try {
+    fun inspect(file: File): Issue? {
+        var mp4 = false
+        return try {
             RandomAccessFile(file, "r").use { raf ->
                 if (!hasMp4Brand(raf)) return null
+                mp4 = true
                 val fileSize = raf.length()
                 val state = State()
                 walk(raf, 0L, fileSize, 0, state)
@@ -87,10 +91,17 @@ object Mp4Probe {
                     else -> null
                 }
             }
-        } catch (_: Throwable) {
-            // 结构坏到连原子都读不出来；交给写入路径按普通错误处理
-            null
+        } catch (t: Throwable) {
+            // **不能在这里返回 null**：null 的含义是「结构验证通过」，
+            // 探测过程中读失败 / 解析崩溃说明根本没验过，放行到写入阶段只会更晚出错。
+            Diag.log(
+                "mp4probe: 探测 ${file.name} 失败 -> ${t.javaClass.name}: ${t.message}\n" +
+                    t.stackTraceToString().take(2000),
+            )
+            if (!mp4) return null // 连 ftyp 都没读到：不是 MP4，交给写入路径按普通错误处理
+            Broken("文件容器结构异常（写前探测失败：${t.javaClass.simpleName}: ${t.message.orEmpty().take(80)}），写入会破坏文件")
         }
+    }
 
     private fun hasMp4Brand(raf: RandomAccessFile): Boolean {
         raf.seek(0)
@@ -174,8 +185,14 @@ object Mp4Probe {
     }
 
     /**
-     * 样本描述（`stsd`）里分辨加密音频：`sinf` / `drms` / `pinf` 都是 FairPlay 的痕迹。
-     * `stsd` 自身是叶子结构，直接读这一小段内容做字符串匹配即可。
+     * 样本描述（`stsd`）里分辨加密音频。
+     *
+     * 按 **box 头**解析：`stsd` 的负载是「version/flags + entry_count + 样本描述条目」，
+     * 条目是标准 box（4 字节长度 + 4 字节类型），加密音频的类型是 `sinf` / `drms` / `pinf`，
+     * 有时外面套一层 `wave`。
+     *
+     * 早先的实现把这段字节当文本做 `String.contains("sinf")`：只要音频参数、
+     * 字符串表或编码器信息里恰好出现这四个字母，正常文件就会被判成 DRM 而拒绝写入。
      */
     private fun scanSampleDescriptions(
         raf: RandomAccessFile,
@@ -183,16 +200,67 @@ object Mp4Probe {
         length: Long,
         state: State,
     ) {
-        val n = minOf(length, 64L * 1024).toInt()
-        if (n <= 0) return
+        val n = minOf(length, MAX_STSD_BYTES).toInt()
+        if (n < 16) return
         val buf = ByteArray(n)
         raf.seek(start)
         if (raf.read(buf, 0, n) < n) return
-        val text = String(buf, Charsets.ISO_8859_1)
-        if (text.contains("sinf") || text.contains("drms") || text.contains("pinf")) {
-            state.drm = true
+        var p = 8 // 4 字节 version/flags + 4 字节 entry_count
+        while (p + 8 <= n) {
+            val size = readU32(buf, p)
+            if (size < 8 || size > n - p) break
+            val end = (p + size).toInt()
+            val type = String(buf, p + 4, 4, Charsets.ISO_8859_1)
+            if (type in DRM_BOXES || containsDrmBox(buf, p + 8, end, 0)) {
+                state.drm = true
+                return
+            }
+            p = end
         }
     }
+
+    /** FairPlay 的痕迹：加密样本描述本身，或其中的 `sinf` / `pinf` 子 box。 */
+    private val DRM_BOXES = setOf("sinf", "drms", "pinf", "enca", "encv")
+
+    /**
+     * 样本描述条目里可能的子 box 起点（相对条目起点）：音频条目 28、QuickTime v1 44、
+     * 视频条目 78 等。逐个试探，**只有整条 box 链正好走到条目末尾**才认定结构可信。
+     */
+    private val SAMPLE_ENTRY_OFFSETS = intArrayOf(28, 36, 44, 78)
+
+    private fun containsDrmBox(
+        buf: ByteArray,
+        start: Int,
+        end: Int,
+        depth: Int,
+    ): Boolean {
+        if (depth > 4) return false
+        for (offset in SAMPLE_ENTRY_OFFSETS) {
+            val from = start + offset
+            if (from + 8 > end) continue
+            var p = from
+            var parsed = true
+            var hit = false
+            while (p + 8 <= end) {
+                val size = readU32(buf, p)
+                if (size < 8 || size > end - p) {
+                    parsed = false
+                    break
+                }
+                val boxEnd = (p + size).toInt()
+                val type = String(buf, p + 4, 4, Charsets.ISO_8859_1)
+                if (type in DRM_BOXES) hit = true
+                // 部分封装把 sinf 藏在 wave box 里
+                if (type == "wave" && containsDrmBox(buf, p + 8, boxEnd, depth + 1)) return true
+                p = boxEnd
+            }
+            if (parsed && p == end && hit) return true
+        }
+        return false
+    }
+
+    /** `stsd` 最多读多少字节：正常文件只有几百字节，这里只是防御。 */
+    private const val MAX_STSD_BYTES = 64L * 1024
 
     private fun readU32(
         b: ByteArray,

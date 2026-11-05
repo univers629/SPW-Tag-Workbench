@@ -3,6 +3,7 @@
 
 package io.github.univers629.spwtagworkbench.backend.read
 
+import io.github.univers629.spwtagworkbench.core.Diag
 import java.io.File
 import java.io.RandomAccessFile
 
@@ -88,7 +89,7 @@ object ApeV2 {
         // 尾部结构按规范就在最后 32 字节，不需要搜索。
         raf.seek(searchEnd - FOOTER_SIZE)
         val footer = ByteArray(FOOTER_SIZE)
-        if (raf.read(footer, 0, FOOTER_SIZE) != FOOTER_SIZE) return null
+        if (!readFully(raf, footer)) return null
         if (String(footer, 0, 8, Charsets.ISO_8859_1) != FOOTER) return null
 
         val size = u32(footer, 12)
@@ -96,6 +97,12 @@ object ApeV2 {
         val flags = u32(footer, 20)
         // `size` = 全部条目 + 尾部，**不含可选头部**（APEv2 规范）。
         if (size < FOOTER_SIZE || size > searchEnd) return null
+        // 尾部自报的大小**不能直接拿来分配**：损坏或伪造的文件会给出几 GB 的值，
+        // 一次 `ByteArray(n)` 就是 OOM。正常标签（含大封面）远小于上限。
+        if (size > MAX_TAG_BYTES) {
+            Diag.log("apev2: 标签自报大小 $size 超过上限 $MAX_TAG_BYTES，已跳过 $searchEnd（文件 ${raf.length()} 字节）")
+            return null
+        }
 
         val tagEnd = searchEnd
         // 条目区起点 = 末尾倒退 size
@@ -106,14 +113,19 @@ object ApeV2 {
         val tagStart = if (hasHeader) itemsStart - FOOTER_SIZE else itemsStart
         if (tagStart < 0 || itemsEnd < itemsStart) return null
 
-        val buf = ByteArray((tagEnd - tagStart).toInt())
+        // 标签区长度仍是 Long：≥2GiB 的文件一旦被转成负数/小值就会读到错位的数据
+        val tagBytes = tagEnd - tagStart
+        if (tagBytes > MAX_TAG_BYTES || tagBytes > Int.MAX_VALUE) return null
+        val buf = ByteArray(tagBytes.toInt())
         raf.seek(tagStart)
-        if (raf.read(buf, 0, buf.size) < FOOTER_SIZE) return null
+        // 一次 read 可能读不满（网络盘 / 并发截断）：没读满就不能按全是有效数据解析
+        if (!readFully(raf, buf)) return null
 
         val items = mutableListOf<Item>()
         var p = (itemsStart - tagStart).toInt()
         val end = (itemsEnd - tagStart).toInt()
-        repeat(count.toInt().coerceAtMost(MAX_ITEMS)) {
+        // count 是无符号 32 位：为负时 repeat(负数) 直接抛异常，先限幅再转 Int
+        repeat(count.coerceAtMost(MAX_ITEMS.toLong()).toInt()) {
             if (p + 8 > end) return@repeat
             val valueLength = u32(buf, p).toInt()
             val itemFlags = u32(buf, p + 4).toInt()
@@ -140,11 +152,12 @@ object ApeV2 {
      *
      * 调用方负责「在临时副本上操作」，因此这里直接截断重写，不需要原子性。
      *
-     * **音频区按字节搬运，不整块读进内存**：APE / WV / TAK 常见 0.5~4GB，
-     * 读成 `ByteArray` 会占用同等内存，且 [Long] 到 [Int] 的转换对 ≥2GiB 的文件
-     * 会溢出成负数（抛异常）或回绕成小值 —— 后者更危险：`setLength` 会把临时副本
-     * 截断到几 MB，而回读校验只验标签、必然通过，于是截断后的文件被当成写入成功
-     * 替换原文件，音频永久丢失。
+     * **音频区原地保留，只截断尾部**：APE / WV / TAK 常见 0.5~4GB。
+     * 早先的实现另开一个只读句柄，把 `[0,audioEnd)` 读出来再写回**同一偏移**
+     * （纯浪费：1GB 文件多写 1GB），现在直接 `setLength(audioEnd)` 后追加新标签，
+     * 音频字节一个都不移动。偏移始终是 [Long]，不做 [Int] 转换 —— ≥2GiB 的文件
+     * 一旦被截断成小值，回读校验只验标签、必然通过，截断后的文件会被当成
+     * 写入成功替换原文件，音频永久丢失。
      */
     fun write(
         file: File,
@@ -180,33 +193,15 @@ object ApeV2 {
         val withoutId3v1 = file.length() - (id3v1?.size ?: 0)
         val audioEnd = existing?.audioEnd ?: trailingTagStart(file, withoutId3v1)
 
-        // 逐块搬运音频区：不做 Long→Int 转换，任意大小都安全
-        val source = RandomAccessFile(file, "r")
-        val target = RandomAccessFile(file, "rw")
-        try {
-            source.seek(0)
-            target.setLength(audioEnd)
-            target.seek(0)
-            val buf = ByteArray(COPY_CHUNK)
-            var remaining = audioEnd
-            while (remaining > 0) {
-                val want = minOf(buf.size.toLong(), remaining).toInt()
-                val n = source.read(buf, 0, want)
-                if (n <= 0) break
-                target.write(buf, 0, n)
-                remaining -= n
-            }
-            target.seek(audioEnd)
-            target.write(tagBytes)
-            id3v1?.let { target.write(it) }
-        } finally {
-            runCatching { source.close() }
-            runCatching { target.close() }
+        // 音频区原地保留：截到音频区末尾，再追加新标签与尾部 ID3v1。
+        // 不需要「读出来再写回同一偏移」的搬运循环（那会让 1GB 文件白写 1GB）。
+        RandomAccessFile(file, "rw").use { raf ->
+            raf.setLength(audioEnd)
+            raf.seek(audioEnd)
+            raf.write(tagBytes)
+            id3v1?.let { raf.write(it) }
         }
     }
-
-    /** 搬运音频区的缓冲大小。 */
-    private const val COPY_CHUNK = 1 shl 20
 
     /**
      * 末尾是 APEv2 尾部结构时，回推出音频区结束位置；否则返回 [end]。
@@ -237,6 +232,28 @@ object ApeV2 {
 
     /** 单个标签最多解析的条目数：防止损坏的 count 字段导致长时间循环。 */
     private const val MAX_ITEMS = 100_000
+
+    /**
+     * 单个标签（含封面）最多占多少字节。
+     *
+     * 尾部结构里的 size 是自报值，损坏/伪造时可以到几 GB；
+     * 64 MiB 已远大于任何正常 APEv2 标签，超过即视为不可信。
+     */
+    private const val MAX_TAG_BYTES = 64L * 1024 * 1024
+
+    /** 读满 [buf]；读不满返回 false。 */
+    private fun readFully(
+        raf: RandomAccessFile,
+        buf: ByteArray,
+    ): Boolean {
+        var read = 0
+        while (read < buf.size) {
+            val n = raf.read(buf, read, buf.size - read)
+            if (n <= 0) return false
+            read += n
+        }
+        return true
+    }
 
     private fun buildItems(items: List<Item>): ByteArray {
         var size = 0

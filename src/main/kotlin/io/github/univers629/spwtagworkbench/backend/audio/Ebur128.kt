@@ -9,6 +9,10 @@ import com.sun.jna.Pointer
 import com.sun.jna.ptr.PointerByReference
 import io.github.univers629.spwtagworkbench.core.Diag
 import java.io.File
+import java.net.URL
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.zip.CRC32
 import kotlin.math.pow
 
 /**
@@ -65,12 +69,51 @@ object Ebur128 {
 
     /** 加载失败的原因，可用时为 null。 */
     val unavailableReason: String? by lazy {
-        runCatching { library() }.exceptionOrNull()?.let { "${it.javaClass.simpleName}: ${it.message}" }
+        runCatching { library() }.exceptionOrNull()?.let { describeLoadFailure(it) }
     }
 
     private val lib: Ebur128Lib by lazy { library() }
 
     private fun library(): Ebur128Lib = Native.load(Ebur128Loader.resolve().absolutePath, Ebur128Lib::class.java)
+
+    /** JNA 的 `error=<码>` 片段；Win32 错误码是区分「缺依赖 / 架构不对 / 导出缺失」的唯一线索。 */
+    private val WIN32_ERROR = Regex("""error[=:\s]+(\d+)""", RegexOption.IGNORE_CASE)
+
+    /**
+     * 把加载失败翻译成能定位问题的一句话。
+     *
+     * 「DLL 没打包」「32 位产物被 x64 JVM 加载（193）」「缺依赖 DLL（126）」
+     * 「导出名对不上（127）」崩出来的都是 `UnsatisfiedLinkError`，
+     * 所以必须补上**加载器实际用的路径**和**Win32 错误码**才可区分。
+     */
+    private fun describeLoadFailure(t: Throwable): String {
+        val path = Ebur128Loader.lastAttempt ?: Ebur128Loader.RESOURCE
+        val code =
+            WIN32_ERROR
+                .find(t.message.orEmpty())
+                ?.groupValues
+                ?.getOrNull(1)
+                ?.toIntOrNull()
+        return buildString {
+            append(t.javaClass.simpleName).append(": ").append(t.message)
+            append("（加载器路径: ").append(path)
+            if (code != null) {
+                append(", Win32 错误码: ").append(code).append(' ').append(win32Hint(code))
+            }
+            append('）')
+        }
+    }
+
+    /** Win32 加载错误码 → 人话；未收录的原样指向错误码表。 */
+    private fun win32Hint(code: Int): String =
+        when (code) {
+            5 -> "拒绝访问（权限或杀软拦截）"
+            126 -> "找不到依赖的 DLL"
+            127 -> "找不到过程；导出表里没有这个符号"
+            193 -> "不是有效的 Win32 程序（常见于 32 位产物被 x64 JVM 加载）"
+            1114 -> "DLL 初始化例程失败"
+            else -> "见 Win32 系统错误码表"
+        }
 
     /**
      * 测量一段交错（interleaved）PCM 的响度与峰值。
@@ -246,13 +289,25 @@ internal interface Ebur128Lib : Library {
  * 所以裸 DLL 只能走 `src/main/resources` → `classes/` 这条路。
  *
  * 宿主会把 `classes/` 解压到磁盘，因此常态是直接命中 `file:` 协议、原地加载；
- * 万一运行在 jar 内（IDE 里跑测试就是这样），才解压到临时文件。
+ * 万一运行在 jar 内（IDE 里跑测试就是这样），才解压到 `%TEMP%`。
+ *
+ * 临时文件名带**长度 + CRC32 指纹**（`spw-ebur128-<len>-<crc>.dll`）。
+ * 原先用 `File.createTempFile` + `deleteOnExit`：Windows 会锁住加载过的 DLL，
+ * 退出时才删必然失败，于是每跑一次测试就在 `%TEMP%` 里多留一个随机名 DLL。
+ * 换成固定名字后，同一份产物跑多少次都复用同一个文件；只有重新编译（指纹变了）
+ * 才会多出一个，且大小一致时直接复用、不再写盘。
  */
 internal object Ebur128Loader {
-    private const val RESOURCE = "/native/win-x64/ebur128.dll"
+    /** 资源路径；Gradle 与打包流程都把它放在 `win-x64/` 下。 */
+    const val RESOURCE = "/native/win-x64/ebur128.dll"
 
     @Volatile
     private var cached: File? = null
+
+    /** 最近一次尝试加载的绝对路径（失败时也留下），供 [Ebur128.unavailableReason] 诊断。 */
+    @Volatile
+    var lastAttempt: String? = null
+        private set
 
     fun resolve(): File {
         cached?.let { if (it.isFile) return it }
@@ -260,20 +315,76 @@ internal object Ebur128Loader {
         val resource = Ebur128Loader::class.java.getResource(RESOURCE)
             ?: error("插件内缺少 $RESOURCE（检查 native/build-native.ps1 是否已执行）")
 
-        val file =
-            if (resource.protocol == "file") {
-                File(resource.toURI())
-            } else {
-                val temp = File.createTempFile("ebur128-", ".dll")
-                temp.deleteOnExit()
-                Ebur128Loader::class.java
-                    .getResourceAsStream(RESOURCE)!!
-                    .use { input -> temp.outputStream().use { output -> input.copyTo(output) } }
-                temp
-            }
+        if (resource.protocol == "file") {
+            val file = File(resource.toURI())
+            lastAttempt = file.absolutePath
+            Diag.log("ebur128: 原生库就绪（就地） ${file.absolutePath} (${file.length()} 字节)")
+            cached = file
+            return file
+        }
 
-        Diag.log("ebur128: 原生库就绪 ${file.absolutePath} (${file.length()} 字节)")
+        val file = resolveTemp(resource)
+        Diag.log("ebur128: 原生库就绪（临时） ${file.absolutePath} (${file.length()} 字节)")
         cached = file
         return file
+    }
+
+    /**
+     * jar 内运行时解压到 `%TEMP%`。
+     *
+     * IO 全部包在 [runCatching] 里：失败只能降级成「响度功能不可用」，
+     * 不能把 `IOException` / `FileSystemException` 裸抛给调用方；
+     * 抛出的 `IllegalStateException` 带路径与原因，由 `available` / `unavailableReason` 兜住。
+     */
+    private fun resolveTemp(resource: URL): File {
+        val bytes = runCatching {
+            Ebur128Loader::class.java.getResourceAsStream(RESOURCE)?.use { it.readBytes() }
+                ?: error("资源流为空")
+        }.getOrElse { cause ->
+            throw IllegalStateException("读取 $RESOURCE 失败（协议 ${resource.protocol}）", cause)
+        }
+
+        val target = File(tempDir(), "spw-ebur128-${bytes.size}-${crc32Hex(bytes)}.dll")
+        lastAttempt = target.absolutePath
+
+        runCatching {
+            // 大小一致即视为同一份产物：直接复用，既不写盘，也不会撞上「文件已被本进程加载」的锁
+            if (!(target.isFile && target.length() == bytes.size.toLong())) {
+                writeAtomically(bytes, target)
+            }
+            require(target.isFile && target.length() == bytes.size.toLong()) {
+                "解压后大小不符（期望 ${bytes.size} 字节）"
+            }
+        }.getOrElse { cause ->
+            throw IllegalStateException("解压 $RESOURCE（${bytes.size} 字节）到 ${target.absolutePath} 失败", cause)
+        }
+
+        return target
+    }
+
+    /** 先写同目录临时文件再改名，避免中途失败或并发读出半截 DLL。 */
+    private fun writeAtomically(
+        bytes: ByteArray,
+        target: File,
+    ) {
+        val staging = File.createTempFile("spw-ebur128-", ".dll")
+        try {
+            staging.writeBytes(bytes)
+            Files.move(staging.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            if (staging.exists()) staging.delete()
+        }
+    }
+
+    /** `%TEMP%` 即 JVM 的 `java.io.tmpdir`；解析不到就报错，不往别处写。 */
+    private fun tempDir(): File =
+        File(System.getProperty("java.io.tmpdir").orEmpty()).takeIf { it.isDirectory }
+            ?: error("无法定位 %TEMP%（java.io.tmpdir=${System.getProperty("java.io.tmpdir")}）")
+
+    /** CRC32 十六进制，补足 8 位，保证文件名稳定且可读。 */
+    private fun crc32Hex(bytes: ByteArray): String {
+        val crc = CRC32()
+        crc.update(bytes)
+        return crc.value.toString(16).padStart(8, '0')
     }
 }

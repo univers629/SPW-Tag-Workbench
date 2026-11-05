@@ -370,23 +370,39 @@ class Aggregator(
         coroutineScope {
             usable.forEach { source ->
                 launch(Dispatchers.IO) {
-                    val outcome = cachedSearch(source, query, SOURCE_TIMEOUT_MS)
-                    val items = rankGroup(query, outcome.candidates)
-                    Diag.log(
-                        "grouped-stream: ${source.label} -> ${items.size} 条" +
-                            "（原始 ${outcome.candidates.size}）" +
-                            if (outcome.failure.isNotBlank()) "（失败：${outcome.failure}）" else "",
-                    )
-                    onGroup(
-                        SourceGroup(
-                            sourceId = source.id,
-                            label = source.label,
-                            weight = source.weight,
-                            // rankGroup 内部已按 MAX_PER_SOURCE 截断，这里不再二次截
-                            items = items,
-                            failure = outcome.failure.ifBlank { null },
-                        ),
-                    )
+                    // 单个源的回调失败**不能**带走兄弟协程。
+                    //
+                    // 这里的 launch 在 coroutineScope 里，子协程抛出的异常会向上传播并
+                    // 取消整个 scope —— 于是「某个源的回调抛了」会变成「所有源都没结果」，
+                    // 但调用方（歌词页）已经靠 onGroup 流式上屏了一部分，语义上更糟。
+                    // 因此在这里就地收口：只记该源失败，兄弟协程照常跑完。
+                    // CancellationException 必须原样上抛，否则外层取消会失效。
+                    try {
+                        val outcome = cachedSearch(source, query, SOURCE_TIMEOUT_MS)
+                        val items = rankGroup(query, outcome.candidates)
+                        Diag.log(
+                            "grouped-stream: ${source.label} -> ${items.size} 条" +
+                                "（原始 ${outcome.candidates.size}）" +
+                                if (outcome.failure.isNotBlank()) "（失败：${outcome.failure}）" else "",
+                        )
+                        onGroup(
+                            SourceGroup(
+                                sourceId = source.id,
+                                label = source.label,
+                                weight = source.weight,
+                                // rankGroup 内部已按 MAX_PER_SOURCE 截断，这里不再二次截
+                                items = items,
+                                failure = outcome.failure.ifBlank { null },
+                            ),
+                        )
+                    } catch (cancel: kotlinx.coroutines.CancellationException) {
+                        throw cancel
+                    } catch (t: Throwable) {
+                        Diag.log(
+                            "grouped-stream: ${source.label} 回调失败 " +
+                                "${t.javaClass.simpleName}: ${t.message.orEmpty().take(60)}",
+                        )
+                    }
                 }
             }
         }
@@ -533,6 +549,15 @@ class Aggregator(
 
         /**
          * 计算等级、去重、排序。纯逻辑，可单测。
+         *
+         * 去重是「同一条录音」的判定（[CandidateScoring.sameRecording]），它的第一道
+         * 判据就是 `normalizeTitle` 相等。旧实现对每条候选线性扫描已有分组，
+         * 每次比较都要重跑一遍 normalizeTitle + 艺术家归一化 + 编辑距离：
+         * 候选 ~200 条时是 ~2 万次配对，其中绝大多数在第一步就该被排除。
+         *
+         * 现在先按归一化标题分桶，**只在桶内**比较艺人 / 时长，配对量接近线性。
+         * 归一化结果缓存在本次调用的局部 HashMap 里（不引入全局缓存：
+         * 词库与检索内容随时会变，全局缓存只会变成一处看不见的陈旧数据源）。
          */
         fun rank(
             query: SearchQuery,
@@ -541,12 +566,22 @@ class Aggregator(
         ): List<RankedCandidate> {
             val groups = mutableListOf<MutableGroup>()
 
+            // raw title → 归一化标题：同一次检索内同名的候选成百上千，只算一次
+            val normalizedTitles = HashMap<String, String>(candidates.size * 2)
+            // 归一化标题 → 该桶里的分组（分组对象同时留在 groups 里保持插入顺序）
+            val buckets = HashMap<String, MutableList<MutableGroup>>()
+
             for (candidate in candidates) {
                 val level = CandidateScoring.level(query, candidate)
                 if (level == 0) continue // 不匹配的直接丢弃，不占列表
-                val existing = groups.firstOrNull { it.matches(candidate) }
+                val titleKey =
+                    normalizedTitles.getOrPut(candidate.title) {
+                        Matching.normalizeTitle(candidate.title)
+                    }
+                val bucket = buckets.getOrPut(titleKey) { mutableListOf() }
+                val existing = bucket.firstOrNull { it.sameInTitleBucket(candidate) }
                 if (existing == null) {
-                    groups +=
+                    val group =
                         MutableGroup(
                             candidate = candidate,
                             level = level,
@@ -554,6 +589,8 @@ class Aggregator(
                             ids = mutableMapOf(candidate.sourceId to candidate.remoteId),
                             weight = weightOf(candidate.sourceId),
                         )
+                    groups += group
+                    bucket += group
                 } else {
                     existing.absorb(candidate, level, weightOf(candidate.sourceId))
                 }
@@ -641,7 +678,15 @@ class Aggregator(
             val ids: MutableMap<String, String>,
             var weight: Int,
         ) {
-            fun matches(other: SourceCandidate): Boolean = CandidateScoring.sameRecording(candidate, other)
+            /**
+             * 桶内匹配：**归一化标题已经由桶键保证相等**，这里只剩另外两条判据。
+             *
+             * 与 [CandidateScoring.sameRecording] 语义等价（它内部第一步就是比归一化标题），
+             * 但省掉了每次比较都重跑一次 normalizeTitle —— 那正是旧实现 O(n²) 的主要成本。
+             */
+            fun sameInTitleBucket(other: SourceCandidate): Boolean =
+                CandidateScoring.artistCompatible(candidate.artist, other.artist) &&
+                    Matching.durationMatches(candidate.durationMs, other.durationMs)
 
             fun absorb(
                 other: SourceCandidate,

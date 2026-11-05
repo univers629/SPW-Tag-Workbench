@@ -25,9 +25,12 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -592,11 +595,36 @@ fun FieldBox(
     readOnly: Boolean = false,
 ) {
     val pal = Salt
-    var draft by remember(value) { mutableStateOf(value) }
+    // 本地缓冲**不随 value 重建**：`remember(value)` 会在每次外部值变化时把
+    // 用户正在打的字整体换掉。改成「进来时取一次，之后由外部变化按需同步」。
+    var draft by remember { mutableStateOf(value) }
     var focused by remember { mutableStateOf(false) }
 
     fun commit() {
         if (draft != value) onCommit(draft.trim())
+    }
+
+    // 外部值变化（切歌、草稿被丢弃、别处写入）时同步缓冲；
+    // 正在输入（有焦点）时不同步，否则会冲掉用户正打的字。
+    LaunchedEffect(value) {
+        if (!focused && draft != value) draft = value
+    }
+
+    // **离开组合也要提交**。
+    //
+    // 侧栏面板挂在 `AnimatedVisibility(visible = open)` 里：关面板 = 整棵子树
+    // dispose，那时不会再收到失焦回调，只靠 onFocusChanged 提交就会丢掉
+    // 「输入完立刻关侧栏」这一次编辑。值没变就不提交，避免制造无谓的脏标记。
+    //
+    // value / onCommit 用 rememberUpdatedState 取最新值：DisposableEffect(Unit)
+    // 只在首次组合时捕获一次，直接读参数会拿到过期的那一份。
+    val latestValue by rememberUpdatedState(value)
+    val latestCommit by rememberUpdatedState(onCommit)
+    DisposableEffect(Unit) {
+        onDispose {
+            val text = draft
+            if (text != latestValue && text.isNotBlank()) latestCommit(text.trim())
+        }
     }
 
     BasicTextField(
@@ -668,8 +696,19 @@ fun EmptyState(
 
 fun fmtTime(ms: Long): String {
     if (ms <= 0L) return "0:00"
-    val totalSec = ms / 1000
-    return "%d:%02d".format(totalSec / 60, totalSec % 60)
+    return fmtTimeSeconds(ms / 1000)
+}
+
+/**
+ * 秒 → `分:秒`（秒两位补零）。
+ *
+ * 不用 `String.format("%d:%02d", ...)`：格式串按默认 Locale 解析，
+ * 部分区域会用本地数字 / 分组符号，而且每次调用都要新建一个 Formatter。
+ * 这里直接拼字符串 —— 没有 Locale 差异，也不分配格式器。
+ */
+fun fmtTimeSeconds(totalSec: Long): String {
+    val s = totalSec.coerceAtLeast(0L)
+    return "${s / 60}:${(s % 60).toString().padStart(2, '0')}"
 }
 
 fun fmtTimeFine(ms: Long): String {
@@ -753,13 +792,20 @@ val MenuRowPadding = 6.dp
 fun menuRowHeight(): Dp {
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
-    return with(density) {
-        measurer
-            .measure(
-                text = "测",
-                style = TextStyle(fontSize = T.label, fontFamily = Host.sans),
-            ).size.height
-            .toDp() + MenuRowPadding * 2
+    val family = Host.sans
+    val style = remember(family) { TextStyle(fontSize = T.label, fontFamily = family) }
+    // 实测只在字体 / 字号 / 密度变化时做一次，组合阶段不再调 measure。
+    // `TextMeasurer` 内部只有 8 条 LRU 记录（同 TimelinePage 的注释）：菜单展开期间
+    // 每次重组都测一遍「测」会把缓存冲掉，并把排版结果留在组合阶段的热路径上。
+    // 密度、字体解析器变化时 rememberTextMeasurer() 会给出新的 measurer，所以这两项
+    // 一并由 key 覆盖，无需再单列 density。
+    return remember(style, measurer) {
+        with(density) {
+            measurer
+                .measure(text = "测", style = style)
+                .size.height
+                .toDp() + MenuRowPadding * 2
+        }
     }
 }
 

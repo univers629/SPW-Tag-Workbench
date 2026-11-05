@@ -114,7 +114,54 @@ object Settings {
     }
 
     private var helper: com.xuncorp.spw.workshop.api.config.ConfigHelper? = null
+
+    /**
+     * 创建 [helper] 的配置管理器。
+     *
+     * 必须留引用：移除监听器要拿同一个 manager，之前 `load()` 里新建即丢，
+     * 结果监听器永远移不掉。
+     */
+    private var configManager: com.xuncorp.spw.workshop.api.config.ConfigManager? = null
+
     private var listenerRegistered = false
+
+    /** 配置是否已装载：停用（[unload]）后迟到的监听回调不再写 Compose 状态。 */
+    @Volatile
+    private var loaded = false
+
+    /**
+     * 配置变化监听器。
+     *
+     * **必须是字段**：注册时传匿名 lambda 的话，[unload] 里的
+     * `removeConfigChangeListener` 拿不到同一个实例，监听器就永远留在宿主里 ——
+     * 停用后仍会回调，并去改一个已经停用实例的 Compose 状态。
+     *
+     * 类型写成 `Consumer` 而不是 Kotlin 函数类型：宿主 API 的参数就是
+     * `java.util.function.Consumer`，函数类型值无法原样传给移除接口。
+     *
+     * **只在 [load] 里创建、[unload] 里丢弃**，不要写成带初始化器的 `val`：
+     * 那会让 `Settings.<clinit>` 去解析 `ConfigHelper`，而宿主 API 是 `compileOnly`，
+     * 纯 JVM 单测（写标签路径会读 `Settings.id3v2Version`）没有这个类，
+     * 类初始化会直接抛 `NoClassDefFoundError`，把「写标签」整条链路带崩。
+     */
+    private var changeListener: java.util.function.Consumer<com.xuncorp.spw.workshop.api.config.ConfigHelper>? = null
+
+    /**
+     * 配置回调入口：在这里做线程切换。
+     *
+     * 回调线程由宿主决定，而 [read] 要写 Compose 状态，只能在 EDT 上做。
+     */
+    private fun applyFrom(changed: com.xuncorp.spw.workshop.api.config.ConfigHelper) {
+        if (!loaded) return
+        if (javax.swing.SwingUtilities.isEventDispatchThread()) {
+            read(changed)
+            return
+        }
+        javax.swing.SwingUtilities.invokeLater {
+            // 排队期间可能已经停用：二次检查，不写已停用实例的状态
+            if (loaded) runCatching { read(changed) }
+        }
+    }
 
     fun load() {
         runCatching {
@@ -122,12 +169,40 @@ object Settings {
             // 与 preference_config.json 里声明的 config 文件名一致
             val config = manager.getConfig("config.json").also { runCatching { it.reload() } }
             helper = config
+            configManager = manager
+            loaded = true
             read(config)
+            // 重复 load()（停用 → 再启用）不重复注册
             if (!listenerRegistered) {
+                val listener = changeListener ?: newChangeListener().also { changeListener = it }
                 listenerRegistered = true
-                manager.addConfigChangeListener { changed -> read(changed) }
+                runCatching { manager.addConfigChangeListener(listener) }
+                    .onFailure { listenerRegistered = false }
             }
         }
+    }
+
+    /** 延迟创建监听器：见 [changeListener] 上关于 `compileOnly` 宿主 API 的说明。 */
+    private fun newChangeListener() =
+        java.util.function.Consumer<com.xuncorp.spw.workshop.api.config.ConfigHelper> { changed ->
+            applyFrom(changed)
+        }
+
+    /**
+     * 停用：移除配置监听器并断开 manager / helper 引用。
+     *
+     * 宿主用 `DefaultPluginManager`，停用后实例被复用、再启用时又会调一次 [load]：
+     * 不移除就会累积监听器，而且已停用实例仍会响应配置变化。
+     */
+    fun unload() {
+        loaded = false
+        changeListener?.let { listener ->
+            runCatching { configManager?.removeConfigChangeListener(listener) }
+        }
+        changeListener = null
+        helper = null
+        configManager = null
+        listenerRegistered = false
     }
 
     /**
@@ -138,12 +213,41 @@ object Settings {
      * 内存里的值还是旧的，结果是改了设置但主视图不变。
      *
      * 工作台每次打开时调用本方法，即可让外部改动生效。
+     *
+     * **失败要能看出来**：以前整段 `runCatching` 吞掉，页面照常打开、设置仍是旧值，
+     * 现象和「没改配置」一模一样。现在返回是否成功，失败写一条 diag.log。
+     *
+     * @return true 表示配置已重新读入并应用；false 表示失败（原因见日志）。
      */
-    fun refresh() {
-        val config = helper ?: return
-        runCatching {
-            config.reload()
+    fun refresh(): Boolean {
+        val config = helper
+        if (config == null) {
+            // 从未 load 成功（或已 unload）：重装一次，而不是静默 return
+            Diag.log("settings: refresh 时还没有配置句柄（从未装载或已卸载），尝试重新 load()")
+            load()
+            if (helper == null) {
+                Diag.log("settings: refresh 失败 —— 重新 load() 仍未拿到配置句柄")
+                return false
+            }
+            // load() 内部已经 read() 过一遍，这里不必再读
+            return true
+        }
+        val reloaded = runCatching { config.reload() }
+        val failure = reloaded.exceptionOrNull()
+        if (failure != null) {
+            Diag.log("settings: refresh 失败 —— reload() 抛 ${failure.javaClass.simpleName}: ${failure.message.orEmpty().take(120)}")
+            return false
+        }
+        if (!reloaded.getOrDefault(false)) {
+            Diag.log("settings: refresh 失败 —— reload() 返回 false（配置文件不存在或读不出来）")
+            return false
+        }
+        return runCatching {
             read(config)
+            true
+        }.getOrElse { t ->
+            Diag.log("settings: refresh 失败 —— 应用配置时抛 ${t.javaClass.simpleName}: ${t.message.orEmpty().take(120)}")
+            false
         }
     }
 

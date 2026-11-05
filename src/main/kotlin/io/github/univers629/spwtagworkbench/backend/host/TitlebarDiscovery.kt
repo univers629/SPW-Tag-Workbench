@@ -42,13 +42,34 @@ object TitlebarDiscovery {
      * 第 6 个 `F` 是按钮宽度，`Function3` 是宿主留给调用方的**图标槽** ——
      * 插件把图标画在这里，按钮外壳（点击、悬停、角色语义）全部由宿主提供。
      */
-    private const val CAPTION =
+    internal const val CAPTION =
         "(Lkotlin/jvm/functions/Function0;" +
             "Ljava/lang/String;" +
             "Landroidx/compose/ui/Modifier;" +
             "Z" +
             "Ljava/lang/String;" +
             "F" +
+            "Lkotlin/jvm/functions/Function3;" +
+            "Landroidx/compose/runtime/Composer;II)V"
+
+    /**
+     * [CAPTION] 的**内部委托重载**：与它只有一个参数之差 —— 少了第 6 个 `F`（按钮宽度）。
+     *
+     * 控件判定是两道：方法本身签名等于 [CAPTION] 且是 static，同时它内部调用了这个
+     * **少一个 float** 的同形状重载。少一个参数会让重载的 descriptor 完全不同，
+     * 所以两者必须各自是完整、独立的常量。
+     *
+     * 这里不能用 `CAPTION.replace(...)` 现算：字符串替换只在「宿主签名恰好还是这个形状」时
+     * 才成立，签名一变就会静默得出一个同样错误的目标，整条发现退化成
+     * `expected one match, found 0`，日志里既看不出是哪个签名变了，也看不出是替换算错了。
+     * 固化成常量后，改签名只需要改这一处，且有名字可对照。
+     */
+    private const val CAPTION_DELEGATE =
+        "(Lkotlin/jvm/functions/Function0;" +
+            "Ljava/lang/String;" +
+            "Landroidx/compose/ui/Modifier;" +
+            "Z" +
+            "Ljava/lang/String;" +
             "Lkotlin/jvm/functions/Function3;" +
             "Landroidx/compose/runtime/Composer;II)V"
 
@@ -88,11 +109,26 @@ object TitlebarDiscovery {
 
     private const val ACC_STATIC = 0x0008
 
-    /** 建立好的字节码索引。 */
+    /**
+     * 建立好的字节码索引，附带**完整性证据**。
+     *
+     * 只报「方法数」是不够的：读类失败或某个 class 解析抛错都会被静默跳过，
+     * 结果看起来仍是「扫描完成、零候选」。点位判定必须先看 [complete]，
+     * 不完整的索引不能用来证明「这个点位不存在」。
+     */
     class HostBytecodeIndex(
         val methods: List<HostMethodBody>,
+        /** 实际读到的 class 数。 */
+        val classCount: Int = 0,
+        /** 读/解析失败的 class 数；非 0 表示索引不完整。 */
+        val parseErrors: Int = 0,
+        /** 被跳过的 `META-INF/versions/`（multi-release）条目数。 */
+        val multiReleaseSkipped: Int = 0,
     ) {
         private val byKey = methods.associateBy { it.method }
+
+        /** 索引是否可信：没有读/解析失败的 class。 */
+        val complete: Boolean get() = parseErrors == 0
 
         fun body(method: HostMethod): HostMethodBody? = byKey[method]
 
@@ -152,15 +188,18 @@ object TitlebarDiscovery {
 
     /** 在已建好的索引上做结构发现（便于单测直接喂索引）。 */
     fun discover(index: HostBytecodeIndex): Sites {
-        // 1) 宿主原生图标按钮控件：签名匹配且是 static，并且内部委托给同形状的方法。
+        // 1) 宿主原生图标按钮控件：签名匹配且是 static，并且内部委托给 [CAPTION_DELEGATE]。
         val control =
             unique(
                 index.methods.filter { body ->
                     body.method.descriptor == CAPTION &&
                         body.isStatic &&
-                        body.calls.any { it.descriptor == CAPTION.replace("String;F", "String;") }
+                        body.calls.any { it.descriptor == CAPTION_DELEGATE }
                 },
                 "caption control",
+                // 失败时把 CAPTION 的 key 片段带进日志：
+                // 0 个候选 = 宿主签名变了；多个候选 = 形状不够唯一。两者处置完全不同。
+                "descriptor=${CAPTION.take(48)}…",
             ).method
 
         // 2) Quick：唯一一个调用了该控件、且自身是 (Composer, Int) 的方法。
@@ -221,9 +260,36 @@ object TitlebarDiscovery {
         return Sites(inClass, control, entries, quick, quickIndex)
     }
 
-    /** 建立索引：支持目录（开发环境）与 jar（打包后的宿主）。 */
+    /**
+     * 建立索引：支持目录（开发环境）与 jar（打包后的宿主）。
+     *
+     * 每个 class 单独隔离：读失败或解析失败只计数、继续扫，
+     * 不中断整次扫描，也不把「少了几个 class」伪装成「完整扫描无候选」。
+     */
     fun read(source: Path): HostBytecodeIndex {
         val methods = ArrayList<HostMethodBody>(24_000)
+        var classCount = 0
+        var parseErrors = 0
+        var multiReleaseSkipped = 0
+        var firstError: String? = null
+
+        fun record(bytes: ByteArray) {
+            classCount++
+            runCatching { parse(bytes, methods) }.onFailure { t ->
+                parseErrors++
+                if (firstError == null) {
+                    firstError = "${t.javaClass.simpleName}: ${t.message.orEmpty().take(80)}"
+                }
+            }
+        }
+
+        fun recordFailure(t: Throwable) {
+            parseErrors++
+            if (firstError == null) {
+                firstError = "${t.javaClass.simpleName}: ${t.message.orEmpty().take(80)}"
+            }
+        }
+
         if (Files.isDirectory(source)) {
             Files.walk(source).use { paths ->
                 paths
@@ -231,7 +297,8 @@ object TitlebarDiscovery {
                     .forEach { path ->
                         check(!Thread.currentThread().isInterrupted) { "titlebar scan cancelled" }
                         runCatching { Files.readAllBytes(path) }
-                            .onSuccess { parse(it, methods) }
+                            .onSuccess { record(it) }
+                            .onFailure { recordFailure(it) }
                     }
             }
         } else {
@@ -240,15 +307,24 @@ object TitlebarDiscovery {
                 while (entries.hasMoreElements()) {
                     val entry = entries.nextElement()
                     if (entry.isDirectory || !entry.name.endsWith(".class")) continue
-                    if (entry.name.startsWith("META-INF/versions/")) continue
+                    if (entry.name.startsWith("META-INF/versions/")) {
+                        multiReleaseSkipped++
+                        continue
+                    }
                     check(!Thread.currentThread().isInterrupted) { "titlebar scan cancelled" }
                     runCatching { jar.getInputStream(entry).use { it.readBytes() } }
-                        .onSuccess { parse(it, methods) }
+                        .onSuccess { record(it) }
+                        .onFailure { recordFailure(it) }
                 }
             }
         }
-        Diag.log("titlebar: 索引完成 ${methods.size} 个方法（source=$source）")
-        return HostBytecodeIndex(methods)
+        Diag.log(
+            "titlebar: 索引完成 ${methods.size} 个方法 / $classCount 个类，" +
+                "解析失败 $parseErrors，跳过 multi-release $multiReleaseSkipped" +
+                (firstError?.let { "，首个错误：$it" } ?: "") +
+                "（source=$source）",
+        )
+        return HostBytecodeIndex(methods, classCount, parseErrors, multiReleaseSkipped)
     }
 
     /**
@@ -328,11 +404,22 @@ object TitlebarDiscovery {
             .also { check(it.returnType == signature.returnType() && it.trySetAccessible()) { "caption control not accessible" } }
     }
 
+    /**
+     * 断言候选恰好一个，否则抛出带角色名的 [IllegalStateException]。
+     *
+     * [detail] 只用于把「为什么找不到」带进异常信息（例如控件的期望描述符片段）：
+     * 这条信息原样进 `Diag` 与 `TitlebarHost.lastError`，
+     * 是线上区分「宿主签名变了」与「候选不唯一」的唯一依据。
+     */
     private fun <T> unique(
         matches: List<T>,
         role: String,
+        detail: String? = null,
     ): T {
-        check(matches.size == 1) { "$role: expected one match, found ${matches.size}" }
+        check(matches.size == 1) {
+            val suffix = detail?.let { " ($it)" }.orEmpty()
+            "$role: expected one match, found ${matches.size}$suffix"
+        }
         return matches.single()
     }
 }

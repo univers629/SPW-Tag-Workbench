@@ -27,6 +27,7 @@ import io.github.univers629.spwtagworkbench.ui.HostPassthrough
 import io.github.univers629.spwtagworkbench.ui.PluginOverlay
 import io.github.univers629.spwtagworkbench.ui.titlebar.TitlebarEntry
 import io.github.univers629.spwtagworkbench.ui.titlebar.TitlebarHost
+import java.nio.file.Files
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 
@@ -73,7 +74,46 @@ class MainPlugin(
     /** 顶部标题栏召唤按钮的句柄。 */
     private var titlebarHandle: AutoCloseable? = null
 
+    /**
+     * 停用标记（实例级）。
+     *
+     * 宿主用 `DefaultPluginManager` 且未重写生命周期：停用后同一实例会被复用，
+     * 再启用时是同一个对象再走一遍 [start]。所以这里不能用伴生静态量，
+     * 而是 [start] 复位、[stop] 置位。
+     *
+     * 所有注册入口开头都要检查它：宿主是否清理钩子，与插件自己是否已经收手是两件事，
+     * 看门狗线程与迟延注册回调在 [stop] 之后仍可能注册出新的钩子。
+     */
+    @Volatile
+    private var closed = false
+
+    /**
+     * 实例代次：每次 [start] / [stop] 自增。
+     *
+     * [closed] 会被下一次 [start] 复位成 false，单靠它挡不住「上一轮遗留的后台回调」
+     * 在下一轮启用时抢着注册；代次对不上就作废。
+     */
+    @Volatile
+    private var generation = 0
+
+    /** 替换看门狗线程；[stop] 里 interrupt 后短暂 join。 */
+    @Volatile
+    private var watchdog: Thread? = null
+
+    /**
+     * 所有 Hook 句柄的读写锁。
+     *
+     * 顶部按钮的注册从句 [start] 线程挪到后台线程后，句柄的赋值与关闭就跨线程了，
+     * 必须成对加锁，否则会出现「[stop] 关了旧句柄、后台线程又赋了新的」。
+     */
+    private val handleLock = Any()
+
     override fun start() {
+        // 实例可能被宿主复用：先复位上一轮留下的生命周期状态。
+        // 代次先自增，让上一轮尚未结束的后台回调（顶部按钮 bind）直接作废。
+        closed = false
+        generation++
+        forceOpaqueByReplace = false
         // 先绑定宿主给出的插件 ID 与宿主版本：后面所有落数据目录、按版本选点位的逻辑都依赖它
         PluginEnv.bind(
             pluginId = pluginContext.pluginId,
@@ -81,14 +121,18 @@ class MainPlugin(
             spwChannel = pluginContext.spwChannel.name,
         )
         L10n.install(HostLanguage.effectiveTag())
+        // 配置体量小、后面的逻辑依赖它，留在启动线程同步读
         Settings.load()
-        // 清掉上次异常退出可能残留的草稿图片临时文件
-        io.github.univers629.spwtagworkbench.data.Drafts
-            .sweepImageDir()
+        // forceOpaque 是进程级状态：上一轮替换体失败时被置成 true，宿主复用实例再启用时
+        // 它仍然在，界面就会一直不透明。每次启动显式复位。
+        Settings.forceOpaque = false
         Diag.session(
             "start v=" + pluginContext.pluginVersion +
                 " spw=" + pluginContext.spwVersion +
                 " channel=" + pluginContext.spwChannel.name +
+                // 工件身份：同版本号的 Steam / MS 渠道、热修包大小不同，只靠版本号无法定位线上问题
+                " " + hostArtifact() +
+                " pointSource=" + pointSource(pluginContext.spwVersion) +
                 " points=" + HostHookPoints.labelOf(HostHookPoints.forVersion(pluginContext.spwVersion)) +
                 " path=" + pluginContext.pluginPath,
         )
@@ -104,16 +148,37 @@ class MainPlugin(
                     .detectDark(),
         )
 
+        // 快捷键先注册：它只依赖 KEY_BINDINGS 权限，不该排在任何可选入口后面 ——
+        // 顶部按钮的结构发现实测要 1.2~1.9 秒，排在它后面会让快捷键一起等。
+        registerShortcut()
         if (canHook) {
             mount()
             registerHostNavigation()
+            // 本函数不再阻塞启动：bind 在极短时间内返回就当场注册，
+            // 否则转后台线程，完成后（且实例仍有效时）再注册。
             registerTitlebarEntry()
         }
-        registerShortcut()
 
-        // 字体：确认用的是宿主 MiSans，而不是系统默认
-        io.github.univers629.spwtagworkbench.core.Host.sans
-        Diag.log("font: " + io.github.univers629.spwtagworkbench.core.Host.fontStatus)
+        // 磁盘扫描与字体加载都不决定「插件能不能用」，一律挪到后台线程。
+        // start() 跑在宿主 UI 线程，实测它曾占住 UI 线程 2.58 秒，
+        // 宿主首次组合浮层因此被推到 +6.6 秒。
+        kotlin.concurrent.thread(isDaemon = true, name = "spw-prestart") {
+            // 清掉上次异常退出可能残留的草稿图片临时文件
+            runCatching {
+                io.github.univers629.spwtagworkbench.data.Drafts
+                    .sweepImageDir()
+            }.onFailure { t ->
+                Diag.log("drafts: 清理图片临时目录失败 ${t.javaClass.simpleName}: ${t.message.orEmpty().take(80)}")
+            }
+            // 字体：确认用的是宿主 MiSans，而不是系统默认。
+            // Host.sans 本身是 by lazy 且失败回退 FontFamily.Default，预热失败不影响界面。
+            runCatching {
+                io.github.univers629.spwtagworkbench.core.Host.sans
+                Diag.log("font: " + io.github.univers629.spwtagworkbench.core.Host.fontStatus)
+            }.onFailure { t ->
+                Diag.log("font: 预热失败 ${t.javaClass.simpleName}: ${t.message.orEmpty().take(80)}")
+            }
+        }
         // 调试自检：数据目录存在 debug-sweep.flag 时，依次打开四个专题页各 700ms，
         // 让每个页面的顶栏组合一次并把 header: 日志写进 diag.log。
         val dataDir = java.io.File(Diag.path).parentFile
@@ -131,6 +196,9 @@ class MainPlugin(
                 Diag.log("sweep: 自检结束")
             }
         }
+        // Repo 的协程作用域在 stop() 里被取消，宿主复用实例再启用时必须先重建生命周期，
+        // 否则 bootstrap 与轮询都跑在已取消的 scope 上，界面永远等不到数据。
+        Repo.onStart()
         Repo.bootstrap()
         Repo.startPlaybackFollow()
         // 启动即探网：网络可达性直接从 diag.log 判断，不需要先操作界面
@@ -141,33 +209,138 @@ class MainPlugin(
     }
 
     override fun stop() {
+        // ① 先落闸：所有注册入口（看门狗、迟延注册回调、界面触发的重装）看到 closed
+        //    立即收手。顺序不能反 —— 先关句柄再置位，关闭期间进来的注册会让钩子在
+        //    停用之后继续生效。
+        closed = true
+        generation++
+        // ② 看门狗：interrupt 打断它的 sleep，再短暂 join 等它退出。
+        //    runCatching 会吞掉 InterruptedException，所以循环里还要自己检查 closed。
+        watchdog?.interrupt()
+        runCatching { watchdog?.join(200L) }
+        watchdog = null
+        // ③ 配置监听器：匿名 lambda 移不掉，停用后仍会回调已停用实例的 Compose 状态
+        Settings.unload()
         ReplaceBridge.reinstall = null
         ReplaceBridge.close = null
-        runCatching { replaceHandle?.close() }
-        runCatching { appendHandle?.close() }
-        runCatching { topLevelHandle?.close() }
-        runCatching { titlebarHandle?.close() }
-        replaceHandle = null
-        appendHandle = null
-        topLevelHandle = null
-        titlebarHandle = null
+        // 句柄的赋值与关闭都走 handleLock：顶部按钮的注册可能在后台线程进行中
+        synchronized(handleLock) {
+            runCatching { replaceHandle?.close() }
+            runCatching { appendHandle?.close() }
+            runCatching { topLevelHandle?.close() }
+            runCatching { titlebarHandle?.close() }
+            replaceHandle = null
+            appendHandle = null
+            topLevelHandle = null
+            titlebarHandle = null
+            // 主动注销宿主导航 hook 与快捷键：句柄一个不漏地关掉
+            for (h in navHandles) runCatching { h.close() }
+            navHandles.clear()
+            runCatching { shortcutHandle?.close() }
+            shortcutHandle = null
+        }
         // 清空宿主方法绑定：下次启用重新扫描，不复用旧句柄
         TitlebarHost.clear()
         // 点位解析缓存同理：宿主升级后旧点位会失效，缓存不得跨启用复用
         navCallerCache = null
         HostPointResolver.clear()
-        // 主动注销宿主导航 hook 与快捷键：句柄一个不漏地关掉
-        for (h in navHandles) runCatching { h.close() }
-        navHandles.clear()
-        runCatching { shortcutHandle?.close() }
-        shortcutHandle = null
         Repo.shutdown()
         SpaceRouter.hideForHostNavigation()
     }
 
-    override fun delete() {}
+    /**
+     * 宿主删除插件时调用：清理**只有插件自己会写**的数据文件。
+     *
+     * 只动两处，其它一概不碰（用户音乐文件、宿主数据目录里的别的内容都不属于本插件）：
+     *
+     * | 目标 | 路径 | 内容 |
+     * | --- | --- | --- |
+     * | 草稿图片临时目录 | `dataDir/draft-images` | `Drafts.imageDir`，草稿只存路径，图都是插件自己落的临时文件 |
+     * | 诊断日志 | `Diag.path` | 插件自己的 `diag.log` |
+     *
+     * **顺序不能反**：日志最后删 —— 前面几步失败时才有地方记原因；先删日志就等于
+     * 把失败说明也一起删掉。全部 `runCatching`：清理是尽力而为，删不掉不能让宿主卸载失败。
+     *
+     * 注意 `Diag` 的写线程是异步的：本方法之后若还有一行日志入队，`diag.log` 会被重新创建。
+     * 这在卸载路径上可接受 —— 那行日志本身就是「插件已被要求删除」之后新产生的内容。
+     */
+    override fun delete() {
+        // ① 草稿图片临时目录：整目录删掉。目录里只有 `Drafts` 写的临时图，
+        //    不递归到 dataDir 本身 —— 配置等其它数据由宿主自己的卸载流程处理。
+        runCatching {
+            PluginEnv.dataDir?.resolve(DRAFT_IMAGES_DIR)?.deleteRecursively()
+        }.onFailure { t ->
+            Diag.log("delete: 清理草稿图片目录失败 ${t.javaClass.simpleName}: ${t.message.orEmpty().take(80)}")
+        }
+        // ② 诊断日志：放在最后。只删绝对路径 —— 宿主还没注入数据目录时 `Diag.path` 是
+        //    "<unavailable>"，按相对路径删会误伤工作目录里的同名文件。
+        runCatching {
+            val log = java.io.File(Diag.path)
+            if (log.isAbsolute) log.delete()
+        }.onFailure { t ->
+            Diag.log("delete: 删除 diag.log 失败 ${t.javaClass.simpleName}: ${t.message.orEmpty().take(80)}")
+        }
+    }
 
+    /**
+     * 宿主本地更新流程**不保证**会调用这里（外部直接替换工件时，插件实例往往连重建都没有），
+     * 因此更新时不清理任何数据；数据清理只在 [delete] 里做。
+     */
     override fun update() {}
+
+    // ── 宿主工件身份 ──────────────────────────────────────────────────────────
+
+    /**
+     * 宿主工件（jar）的路径；取不到返回 null。
+     *
+     * 与 `HostPointResolver` 建索引用的是同一个来源（宿主自身的 codeSource），
+     * 保证日志里的工件就是点位实际作用的那个。只取路径，不打开、不读内容。
+     */
+    private fun hostSource(): java.nio.file.Path? {
+        // 用 return@runCatching 而不是裸 return：表达式体函数里不允许 return
+        return runCatching {
+            val host = WorkshopApi.instance
+            val codeSource = host.javaClass.protectionDomain.codeSource ?: return@runCatching null
+            java.nio.file.Path
+                .of(codeSource.location.toURI())
+        }.getOrNull()
+    }
+
+    /** 宿主工件的字节数（只 stat，不读内容）；取不到返回 null。 */
+    private fun hostArtifactSize(): Long? =
+        try {
+            Files.size(hostSource() ?: return null)
+        } catch (_: Throwable) {
+            null
+        }
+
+    /**
+     * 工件身份串：`artifact=<绝对路径>(<字节数>B)`，取不到时 `artifact=?`。
+     *
+     * 线上「按钮没了 / 点位没命中」时要能直接回答「是哪一个宿主工件」：
+     * 同版本号的 Steam / MS 渠道与热修包大小不同，静态点位表正是按工件大小失效的。
+     * 只 stat：工件 111 MB，启动路径上不能为了一行日志去读它；异常一律不外抛。
+     */
+    private fun hostArtifact(): String {
+        val path = hostSource() ?: return "artifact=?"
+        val size = hostArtifactSize() ?: return "artifact=$path"
+        return "artifact=$path(${size}B)"
+    }
+
+    /**
+     * 点位来源：启动这一刻能确定的那部分。
+     *
+     * - `static`：版本已实测且工件大小对得上，`HostPointResolver` 会直接走静态表（零扫描）
+     * - `verify`：静态表不可信，会建索引校验 / 结构发现；具体结论由 resolver 自己记 `source=`
+     * - `unknown`：工件大小取不到，无法判断（此时 resolver 也按不可信处理）
+     *
+     * 与 resolver 的判定共用 [HostHookPoints.trustedForThisHost]，
+     * 避免日志里的来源和实际走的路径不是同一套判据。
+     */
+    private fun pointSource(version: String): String {
+        val size = hostArtifactSize() ?: return "unknown"
+        return if (HostHookPoints.trustedForThisHost(version, size)) "static" else "verify"
+    }
 
     // ── 快捷键 ────────────────────────────────────────────────────────────────
 
@@ -180,12 +353,13 @@ class MainPlugin(
      * 需要 KEY_BINDINGS 权限，且必须在 [start] 线程内注册。
      */
     private fun registerShortcut() {
+        if (closed) return
         runCatching {
             if (!WorkshopApi.manager.isPermissionGranted(PluginPermission.KEY_BINDINGS)) {
                 Diag.log("shortcut: 未授予 KEY_BINDINGS，跳过注册")
                 return
             }
-            shortcutHandle =
+            val handle =
                 WorkshopApi.manager.keyBindingManager.register(
                     actionId = "open-workbench",
                     title = L10n.t("shortcut.toggleWorkbench"),
@@ -203,7 +377,15 @@ class MainPlugin(
                     // 与宽视图右上角的关闭按钮形成同一对动作。
                     runCatching { javax.swing.SwingUtilities.invokeLater { toggleWorkbench() } }
                 }
-            Diag.log("shortcut: 已注册 open-workbench（开合工作台，默认 Ctrl+Alt+T，可在宿主快捷键设置中改键）")
+            synchronized(handleLock) {
+                if (closed) {
+                    // 注册与停用赛跑：句柄不能留给一个已经停用的实例
+                    runCatching { handle.close() }
+                } else {
+                    shortcutHandle = handle
+                    Diag.log("shortcut: 已注册 open-workbench（开合工作台，默认 Ctrl+Alt+T，可在宿主快捷键设置中改键）")
+                }
+            }
         }.onFailure { t ->
             Diag.log("shortcut: 注册失败 ${t.javaClass.simpleName}: ${t.message.orEmpty().take(80)}")
         }
@@ -268,6 +450,7 @@ class MainPlugin(
     private var forceOpaqueByReplace = false
 
     private fun installTopLevelSidebar() {
+        if (closed) return
         // 层级 A 三点：已测版本直取静态表（零扫描）；未测版本经角色 + 调用点校验，
         // 不过即返回 null，退回层级 B。不做自动发现（两个候选无原则性判据可区分）。
         val points = HostPointResolver.resolveTopLevel()
@@ -276,7 +459,7 @@ class MainPlugin(
             return
         }
         val (className, methodName, inClass) = points
-        topLevelHandle =
+        val handle =
             runCatching {
                 WorkshopApi.hookRegistrar.afterComposable(
                     className = className,
@@ -294,48 +477,106 @@ class MainPlugin(
                     "mount: 顶层注册异常 ${t.javaClass.name}: ${t.message.orEmpty().take(120)}",
                 )
             }.getOrNull()
-        if (topLevelHandle != null) {
-            io.github.univers629.spwtagworkbench.ui.sidebar.SidebarLayerState.location =
-                io.github.univers629.spwtagworkbench.ui.sidebar.SidebarLayerLocation.TOP
-            Diag.log("mount: 顶层侧栏已注册（层级 A）")
-        } else {
+        if (handle == null) {
             Diag.log("mount: 顶层注册失败，侧栏退回应用页层（层级 B）")
+            return
         }
+        synchronized(handleLock) {
+            if (closed) {
+                // 注册与停用赛跑：句柄不能留给一个已经停用的实例
+                runCatching { handle.close() }
+                return
+            }
+            topLevelHandle = handle
+        }
+        io.github.univers629.spwtagworkbench.ui.sidebar.SidebarLayerState.location =
+            io.github.univers629.spwtagworkbench.ui.sidebar.SidebarLayerLocation.TOP
+        Diag.log("mount: 顶层侧栏已注册（层级 A）")
     }
 
     /**
      * **顶部标题栏召唤按钮**。
      *
-     * 扫描宿主 jar（4 万多个 class）在后台线程执行，但本函数**会阻塞等待**结果：
-     * Hook 注册必须发生在宿主组合线程之前，因此只能同步取回点位。
-     * 代价是插件启动最多多等这次扫描（实测约 1~3 秒），
-     * 由 [TITLEBAR_DISCOVERY_TIMEOUT_MS] 封顶；超时即放弃顶部按钮。
+     * bind 要扫描宿主 jar（4 万多个 class），实测 1.2~1.9 秒。这里给启动线程设一个
+     * 极短的预算 [TITLEBAR_BIND_FAST_WAIT_MS]：
+     *
+     * | 情况 | 处理 |
+     * | --- | --- |
+     * | bind 在预算内返回 | 照旧当场同步注册（静态快路径命中时就是这种） |
+     * | 预算内没返回 | **不等**，交给后台线程，bind 完成后按 `closed` + 代次复查再注册 |
+     *
+     * 注册晚于宿主本次组合时，按钮会在宿主下一次重组标题栏时出现（标题栏随播放状态
+     * 频繁重组），不会影响已有功能 —— 可选入口不值得为它拖住 start()。
      *
      * 失败容忍：顶部点位是纯结构推断，跨版本风险高于未混淆的类名。
      * 任何一步对不上都只记日志，插件其余功能照常。
      */
     private fun registerTitlebarEntry() {
+        if (closed) return
         val position = TitlebarDiscovery.Position.fromKey(Settings.titlebarPosition)
-        runCatching {
-            val bound =
-                CompletableFuture
-                    .supplyAsync { TitlebarHost.bind(position) }
-                    .get(TITLEBAR_DISCOVERY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            check(bound) { TitlebarHost.lastError ?: "bind failed" }
-            val anchor = checkNotNull(TitlebarHost.anchor) { "anchor unavailable" }
-            val inClass = checkNotNull(TitlebarHost.inClass) { "inClass unavailable" }
-            titlebarHandle = TitlebarEntry.register(anchor, inClass)
-            Diag.log("mount: 顶部召唤按钮已注册（position=${position.key}）")
-        }.onFailure { t ->
-            Diag.log("mount: 顶部召唤按钮不可用 ${t.javaClass.simpleName}: ${t.message.orEmpty().take(120)}")
-            titlebarHandle = null
+        val gen = generation
+        val binding = CompletableFuture.supplyAsync { TitlebarHost.bind(position) }
+        val bound =
+            runCatching {
+                binding.get(TITLEBAR_BIND_FAST_WAIT_MS, TimeUnit.MILLISECONDS)
+            }.getOrNull()
+        if (bound != null) {
+            if (bound) registerTitlebarHook(position) else logTitlebarUnavailable()
+            return
+        }
+        // 慢路径：bind 还在跑。注册放到后台线程，start() 立刻返回。
+        Diag.log("mount: 顶部按钮 bind 超过 ${TITLEBAR_BIND_FAST_WAIT_MS}ms，转后台线程注册（启动不再等待）")
+        kotlin.concurrent.thread(isDaemon = true, name = "spw-titlebar-bind") {
+            val ok =
+                runCatching {
+                    binding.get(TITLEBAR_DISCOVERY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                }.getOrDefault(false)
+            // 停用或已经重新启用过一轮：迟延注册一律作废，否则钩子会装到已停用的实例上
+            if (closed || gen != generation) {
+                Diag.log("mount: 顶部按钮 bind 结束时插件已停用/已重启，跳过注册")
+                return@thread
+            }
+            if (ok) registerTitlebarHook(position) else logTitlebarUnavailable()
         }
     }
 
+    /**
+     * 用已完成的 bind 结果注册顶部按钮。
+     *
+     * 可能在后台线程被调用（[registerTitlebarEntry] 的慢路径），
+     * 因此句柄写入走 [handleLock]，并在写入前复查 [closed]。
+     */
+    private fun registerTitlebarHook(position: TitlebarDiscovery.Position) {
+        if (closed) return
+        runCatching {
+            val anchor = checkNotNull(TitlebarHost.anchor) { "anchor unavailable" }
+            val inClass = checkNotNull(TitlebarHost.inClass) { "inClass unavailable" }
+            val handle = TitlebarEntry.register(anchor, inClass)
+            synchronized(handleLock) {
+                if (closed) {
+                    runCatching { handle.close() }
+                } else {
+                    titlebarHandle = handle
+                    Diag.log("mount: 顶部召唤按钮已注册（position=${position.key}）")
+                }
+            }
+        }.onFailure { t ->
+            Diag.log("mount: 顶部召唤按钮不可用 ${t.javaClass.simpleName}: ${t.message.orEmpty().take(120)}")
+            synchronized(handleLock) { titlebarHandle = null }
+        }
+    }
+
+    /** 顶部按钮拿不到点位：只记日志，其余功能照常。 */
+    private fun logTitlebarUnavailable() {
+        Diag.log("mount: 顶部召唤按钮不可用 ${TitlebarHost.lastError ?: "bind failed"}")
+        synchronized(handleLock) { titlebarHandle = null }
+    }
+
     /** 主界面：浮层模式。宿主自己画内容，插件叠一层，未展开时完全透明。 */
-    private fun installAppend(): Boolean =
-        try {
-            appendHandle =
+    private fun installAppend(): Boolean {
+        if (closed) return false
+        return try {
+            val handle =
                 WorkshopApi.hookRegistrar.afterComposable(
                     className = NAV_CLASS,
                     methodName = NAV_METHOD,
@@ -344,20 +585,32 @@ class MainPlugin(
                 ) {
                     PluginOverlay()
                 }
-            Diag.log("mount: afterComposable registered (plugin overlay)")
-            true
+            synchronized(handleLock) {
+                if (closed) {
+                    // 注册与停用赛跑：句柄不能留给一个已经停用的实例
+                    runCatching { handle.close() }
+                    appendHandle = null
+                    false
+                } else {
+                    appendHandle = handle
+                    Diag.log("mount: afterComposable registered (plugin overlay)")
+                    true
+                }
+            }
         } catch (e: Throwable) {
             Diag.log("mount: afterComposable FAILED ${e.javaClass.name}: ${e.message}")
-            appendHandle = null
+            synchronized(handleLock) { appendHandle = null }
             false
         }
+    }
 
     /** 材质增强：宿主内容透传。异常必须进日志，不能被吞掉。 */
-    private fun tryInstallReplace(): Boolean =
-        try {
+    private fun tryInstallReplace(): Boolean {
+        if (closed) return false
+        return try {
             ShellState.replaceAlive = false
-            ShellState.replaceInvocations = 0
-            replaceHandle =
+            ShellState.resetReplaceInvocations()
+            val handle =
                 WorkshopApi.hookRegistrar.replaceComposable(
                     className = NAV_CLASS,
                     methodName = NAV_METHOD,
@@ -366,14 +619,26 @@ class MainPlugin(
                 ) {
                     HostPassthrough()
                 }
-            replaceMode = ReplaceMode.NAV
-            Diag.log("mount: replaceComposable registered (host passthrough)")
-            true
+            synchronized(handleLock) {
+                if (closed) {
+                    // 停用发生在注册期间：句柄必须立刻关掉，否则停用后宿主仍被替换体接管
+                    runCatching { handle.close() }
+                    replaceHandle = null
+                    Diag.log("mount: replaceComposable 注册完成时插件已停用，句柄已关闭")
+                    false
+                } else {
+                    replaceHandle = handle
+                    replaceMode = ReplaceMode.NAV
+                    Diag.log("mount: replaceComposable registered (host passthrough)")
+                    true
+                }
+            }
         } catch (e: Throwable) {
             Diag.log("mount: replaceComposable FAILED ${e.javaClass.name}: ${e.message}")
-            replaceHandle = null
+            synchronized(handleLock) { replaceHandle = null }
             false
         }
+    }
 
     /**
      * 重装替换体：界面侧在「宽视图打开、但宿主内容未被接管」时调用。
@@ -382,26 +647,42 @@ class MainPlugin(
      * 句柄失效就重装，宿主内容便会重新按需隐身。
      */
     private fun reinstallReplace(): Boolean {
+        if (closed) return false
         if (!materialAvailable) return false
-        runCatching { replaceHandle?.close() }
-        replaceHandle = null
-        ShellState.replaceInvocations = 0
+        synchronized(handleLock) {
+            runCatching { replaceHandle?.close() }
+            replaceHandle = null
+        }
+        ShellState.resetReplaceInvocations()
         return tryInstallReplace()
     }
 
     /** 只关闭替换句柄：宿主进过组合但没走完时用，避免宿主内容区留下空白。 */
     private fun closeReplace() {
-        runCatching { replaceHandle?.close() }
-        replaceHandle = null
+        synchronized(handleLock) {
+            runCatching { replaceHandle?.close() }
+            replaceHandle = null
+        }
         Settings.forceOpaque = true
     }
 
-    /** 等存活标记落地；返回等结束时是否已存活。 */
+    /**
+     * 等存活标记落地；返回等结束时是否已存活。
+     *
+     * 停用会 interrupt 看门狗线程：这里必须把 [InterruptedException] 当成「立刻交还」，
+     * 而不是让 `runCatching` 吞掉后继续按原节奏睡 —— 调用方会在返回后按 `closed` 收手。
+     */
     private fun awaitReplaceAlive(timeoutMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             if (ShellState.replaceAlive) return true
-            Thread.sleep(250)
+            try {
+                Thread.sleep(250L)
+            } catch (_: InterruptedException) {
+                // 交还中断标志，由调用方决定退出
+                Thread.currentThread().interrupt()
+                return ShellState.replaceAlive
+            }
         }
         return ShellState.replaceAlive
     }
@@ -412,8 +693,16 @@ class MainPlugin(
      */
     private fun installReplaceWithRetry(): Boolean {
         repeat(REPLACE_INSTALL_TRIES) { index ->
+            if (closed) return false
             if (tryInstallReplace()) return true
-            if (index < REPLACE_INSTALL_TRIES - 1) Thread.sleep(REPLACE_INSTALL_RETRY_MS)
+            if (index < REPLACE_INSTALL_TRIES - 1) {
+                try {
+                    Thread.sleep(REPLACE_INSTALL_RETRY_MS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
         }
         return false
     }
@@ -435,67 +724,93 @@ class MainPlugin(
      * 界面照常可开，宿主下次组合页面时材质自己回来。
      */
     private fun startReplaceWatchdog() {
-        Thread({
-            runCatching {
-                val deadline = System.currentTimeMillis() + REPLACE_BUDGET_MS
-                var round = 0
-                while (System.currentTimeMillis() < deadline && !ShellState.replaceAlive) {
-                    round++
-                    awaitReplaceAlive(REPLACE_WAIT_MS)
-                    if (ShellState.replaceAlive) break
-                    if (ShellState.replaceInvocations == 0) {
-                        // 宿主还没调用替换体。句柄仍然有效，关掉它反而会让宿主之后的
-                        // 组合落空（插件启动占着 EDT 约 5 秒，期间不会有页面组合），
-                        // 因此这里只等，由总观察时长兜底。
-                        continue
+        if (closed) return
+        val gen = generation
+        val thread =
+            Thread({
+                runCatching {
+                    val deadline = System.currentTimeMillis() + REPLACE_BUDGET_MS
+                    var round = 0
+                    while (System.currentTimeMillis() < deadline && !ShellState.replaceAlive) {
+                        // 停用（或已经重新启用过一轮）就立刻退出：
+                        // 旧实例不得再改新实例的材质状态，更不得再注册钩子。
+                        if (closed || gen != generation) return@runCatching
+                        round++
+                        awaitReplaceAlive(REPLACE_WAIT_MS)
+                        // runCatching 会吞掉 InterruptedException，所以这里必须自己判停用
+                        if (closed || gen != generation) return@runCatching
+                        if (ShellState.replaceAlive) break
+                        if (ShellState.replaceInvocations == 0) {
+                            // 宿主还没调用替换体。句柄仍然有效，关掉它反而会让宿主之后的
+                            // 组合落空（插件启动占着 EDT 约 5 秒，期间不会有页面组合），
+                            // 因此这里只等，由总观察时长兜底。
+                            continue
+                        }
+                        // 宿主刚进入替换体：存活标记要等这一帧组合结束才置位。这里的判断与
+                        // 上面的分支必须基于同一次观察，否则状态在两次读取之间翻转会误判。
+                        awaitReplaceAlive(REPLACE_ALIVE_GRACE_MS)
+                        if (closed || gen != generation) return@runCatching
+                        if (ShellState.replaceAlive) break
+                        // 宽限过后仍没有存活信号：替换体可能白屏，关掉再重装。
+                        Diag.log(
+                            "material: replace 第 $round 轮未存活 " +
+                                "invocations=${ShellState.replaceInvocations} err=${ShellState.replaceError ?: "-"}",
+                        )
+                        synchronized(handleLock) {
+                            runCatching { replaceHandle?.close() }
+                            replaceHandle = null
+                        }
+                        forceOpaqueByReplace = true
+                        Settings.forceOpaque = true
+                        Thread.sleep(REPLACE_RETRY_DELAY_MS)
+                        ShellState.resetReplaceInvocations()
+                        ShellState.replaceError = null
+                        installReplaceWithRetry()
                     }
-                    // 宿主刚进入替换体：存活标记要等这一帧组合结束才置位。这里的判断与
-                    // 上面的分支必须基于同一次观察，否则状态在两次读取之间翻转会误判。
-                    awaitReplaceAlive(REPLACE_ALIVE_GRACE_MS)
-                    if (ShellState.replaceAlive) break
-                    // 宽限过后仍没有存活信号：替换体可能白屏，关掉再重装。
-                    Diag.log(
-                        "material: replace 第 $round 轮未存活 " +
-                            "invocations=${ShellState.replaceInvocations} err=${ShellState.replaceError ?: "-"}",
-                    )
-                    runCatching { replaceHandle?.close() }
-                    replaceHandle = null
-                    forceOpaqueByReplace = true
-                    Settings.forceOpaque = true
-                    Thread.sleep(REPLACE_RETRY_DELAY_MS)
-                    ShellState.replaceInvocations = 0
-                    ShellState.replaceError = null
-                    installReplaceWithRetry()
-                }
-                if (ShellState.replaceAlive) {
-                    Diag.log("material: replace alive ✓ (宿主内容透传中)")
-                    if (forceOpaqueByReplace) {
-                        // 之前失败时把界面转成了不透明，现在透传成功要恢复材质
-                        Settings.forceOpaque = false
-                        forceOpaqueByReplace = false
-                        Diag.log("material: 恢复材质（forceOpaque=false）")
+                    // 观察窗口收尾时也要判停用：否则停用后的收尾会去改 forceOpaque / 补注册钩子
+                    if (closed || gen != generation) return@runCatching
+                    if (ShellState.replaceAlive) {
+                        Diag.log("material: replace alive ✓ (宿主内容透传中)")
+                        if (forceOpaqueByReplace) {
+                            // 之前失败时把界面转成了不透明，现在透传成功要恢复材质
+                            Settings.forceOpaque = false
+                            forceOpaqueByReplace = false
+                            Diag.log("material: 恢复材质（forceOpaque=false）")
+                        }
+                    } else {
+                        // 观察窗口内没等到组合：界面按实色呈现，照常可开可用。
+                        // 句柄保留：宿主之后任何一次组合页面都会重新接管，材质随之恢复。
+                        Diag.log(
+                            "material: replace ${REPLACE_BUDGET_MS}ms 内未被组合 -> 本次实色呈现" +
+                                "（句柄保留，宿主下次组合仍会接管）",
+                        )
+                        // 兜底：界面挂在浮层钩子上，替换失败只丢材质。浮层钩子在启动时
+                        // 未装上时这里补一次，避免点开没有界面。
+                        if (!closed && appendHandle == null) installAppend()
                     }
-                } else {
-                    // 观察窗口内没等到组合：界面按实色呈现，照常可开可用。
-                    // 句柄保留：宿主之后任何一次组合页面都会重新接管，材质随之恢复。
-                    Diag.log(
-                        "material: replace ${REPLACE_BUDGET_MS}ms 内未被组合 -> 本次实色呈现" +
-                            "（句柄保留，宿主下次组合仍会接管）",
-                    )
-                    // 兜底：界面挂在浮层钩子上，替换失败只丢材质。浮层钩子在启动时
-                    // 未装上时这里补一次，避免点开没有界面。
-                    if (appendHandle == null) installAppend()
+                }.onFailure { t ->
+                    // 停用时 interrupt 打断 sleep 会走到这里，属正常路径，不当失败记录
+                    if (t !is InterruptedException) {
+                        Diag.log("material: 看门狗异常 ${t.javaClass.simpleName}: ${t.message.orEmpty().take(80)}")
+                    }
                 }
-            }
-        }, "spw-replace-watchdog").apply { isDaemon = true }.start()
+                // 循环结束（含被停用打断）后清掉引用：只在仍指向自己时才清，
+                // 避免把「停用后重新启用」新建的那一个看门狗引用抹掉。
+                if (watchdog === Thread.currentThread()) watchdog = null
+            }, "spw-replace-watchdog")
+        thread.isDaemon = true
+        watchdog = thread
+        thread.start()
     }
 
     // ── 宿主跳页时收起宽视图，避免盖住宿主自己的页面 ───────────────────────────
 
     private fun registerHostNavigation() {
+        if (closed) return
         runCatching {
+            val handles = ArrayList<AutoCloseable>()
             for (method in listOf("navigate", "replace")) {
-                navHandles +=
+                handles +=
                     WorkshopApi.hookRegistrar.hookMethod(
                         className = "com.xuncorp.voxzen.ui.navigation.Navigator",
                         methodName = method,
@@ -504,7 +819,7 @@ class MainPlugin(
                         before { SpaceRouter.hideForHostNavigation() }
                     }
             }
-            navHandles +=
+            handles +=
                 WorkshopApi.hookRegistrar.hookMethod(
                     className = "com.xuncorp.voxzen.ui.navigation.Navigator",
                     methodName = "forward",
@@ -512,7 +827,15 @@ class MainPlugin(
                 ) {
                     before { SpaceRouter.hideForHostNavigation() }
                 }
-            Diag.log("mount: 宿主导航 hook 已注册 ${navHandles.size} 个")
+            synchronized(handleLock) {
+                if (closed) {
+                    // 注册与停用赛跑：这批句柄一个都不能留
+                    for (h in handles) runCatching { h.close() }
+                    return
+                }
+                navHandles += handles
+                Diag.log("mount: 宿主导航 hook 已注册 ${navHandles.size} 个")
+            }
         }
     }
 
@@ -520,6 +843,15 @@ class MainPlugin(
         /** 应用页层的插入点：位于 PlayerSurfaceGlass / PlayerBottomSheet 之前。 */
         private const val NAV_CLASS = "com.xuncorp.voxzen.ui.navigation.AppNavigationKt"
         private const val NAV_METHOD = "AppNavigation"
+
+        /**
+         * 草稿图片临时目录名：`<dataDir>/draft-images`。
+         *
+         * 名称必须与 `Drafts.imageDir` 里 `base.resolve("draft-images")` 一致。
+         * 那里是私有的，只有 [delete] 需要跨到这个目录，所以在这里留一份常量，
+         * 而不是为了删目录去给 `Drafts` 开新接口（改布局时两处一起改）。
+         */
+        private const val DRAFT_IMAGES_DIR = "draft-images"
 
         /**
          * 层级 B 的 `inClass`（`AppNavigation` 的实际调用方，Compose 混淆名）。
@@ -568,7 +900,16 @@ class MainPlugin(
         private const val REPLACE_INSTALL_RETRY_MS = 300L
 
         /**
-         * 顶部按钮的结构发现预算。
+         * 顶部按钮 bind 的**同步预算**：启动线程最多只等这么久。
+         *
+         * `TitlebarHost.bind` 命中已测版本的静态快路径时是毫秒级，300ms 足够；
+         * 没命中就转后台线程，start() 不再为这个可选入口等待
+         * （实测全量扫描 1.2~1.9 秒，曾把宿主首次组合推到 +6.6 秒）。
+         */
+        private const val TITLEBAR_BIND_FAST_WAIT_MS = 300L
+
+        /**
+         * 顶部按钮结构发现的**总预算**（后台线程用）。
          *
          * 扫描宿主 jar 实测约 1～3 秒；超时即放弃顶部按钮，
          * 不让一个可选入口拖住整个插件启动。

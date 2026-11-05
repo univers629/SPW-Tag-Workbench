@@ -28,6 +28,34 @@ object Id3v2 {
         val bytes: ByteArray,
     )
 
+    /**
+     * 一条 `COMM` 帧：`语言(3) + 描述符 + 0 + 正文`。
+     *
+     * 描述符是区分多条注释的唯一依据（iTunNORM / iTunSMPB 就是带描述符的 COMM），
+     * 因此语言与描述符都要原样保存，写回时不能再统一成 `XXX` / 空。
+     */
+    class Comment(
+        val language: String,
+        val description: String,
+        val text: String,
+    )
+
+    /**
+     * 未解码的帧：帧 ID + **完整帧字节**（含 10 字节帧头）。
+     *
+     * 用于原样透传 —— 这类帧（`PRIV` / `UFID` / `POPM` / `MCDI` …）本模块不解析，
+     * 重建标签时若按「认识的帧」重写，它们会被静默删除。
+     */
+    class RawFrame(
+        val id: String,
+        /** 完整帧字节（帧头 + 帧体），与 [major] 对应版本的编码一致。 */
+        val bytes: ByteArray,
+        /** 来源标签的主版本（2.3 / 2.4）。 */
+        val major: Int,
+        /** 帧格式标志字节；非 0 表示带压缩/加密/分组/长度指示。 */
+        val formatFlags: Int,
+    )
+
     /** 解析结果。 */
     class Tag(
         val major: Int,
@@ -46,6 +74,21 @@ object Id3v2 {
          * 描述符按规范大小写不敏感，这里统一按原样存，查找时忽略大小写。
          */
         val userTexts: Map<String, String> = emptyMap(),
+        /**
+         * 未解码帧的原始字节（`PRIV` / `UFID` / `POPM` / `GEOB` / `MCDI` / `RVA2`
+         * 以及带压缩/加密标志的帧）。
+         *
+         * 早先这些帧在重建时被静默丢掉：写一个标题，其余信息全部消失。
+         * [build] 会按原字节透传，跨版本时再判断能否安全重写帧头。
+         */
+        val rawFrames: List<RawFrame> = emptyList(),
+        /**
+         * 全部 `COMM` 帧。
+         *
+         * `COMM` 靠帧内的**描述符**区分（`iTunNORM` / `iTunSMPB` 都住在这里），
+         * 一个帧 ID 对应多条值，不能像普通文本帧那样只留第一条。
+         */
+        val comments: List<Comment> = emptyList(),
     ) {
         fun text(frameId: String): String? = fields[frameId]
 
@@ -156,8 +199,17 @@ object Id3v2 {
     ): Tag? {
         if (offset + HEADER_SIZE > bytes.size) return null
         if (!hasMagic(bytes, offset)) return null
-        val major = bytes[offset + 3].toInt() and 0xFF
-        if (major !in 3..4) return null // 2.2 用 3 字节帧 ID，单独一种解析，暂不支持
+        // 头本身合法但版本是 2.2：2.2 用 3 字节帧 ID，与 2.3/2.4 完全不同的解析。
+        // **不能当成「没有标签」返回 null** —— AAC 裸流会把旧标签当音频保留，
+        // 再追加一份新标签，得到一个两份标签的文件。
+        val parsed = header(bytes.copyOfRange(offset, offset + HEADER_SIZE)) ?: return null
+        val major = parsed.major
+        if (major == 2) {
+            throw IllegalStateException(
+                "ID3v2.2 标签使用 3 字节帧 ID，暂不支持解析与重写；为避免留下双标签，已拒绝写入",
+            )
+        }
+        if (major !in 3..4) return null
         val flags = bytes[offset + 5].toInt() and 0xFF
         val declared = syncsafe(bytes, offset + 6)
         val bodyEnd = minOf(offset + HEADER_SIZE + declared, bytes.size)
@@ -179,25 +231,66 @@ object Id3v2 {
 
         val fields = LinkedHashMap<String, String>()
         val userTexts = LinkedHashMap<String, String>()
+        val comments = mutableListOf<Comment>()
+        val rawFrames = mutableListOf<RawFrame>()
         var lyrics: String? = null
         val pictures = mutableListOf<Picture>()
         while (p + 10 <= body.size) {
             if (body[p] == 0.toByte()) break // 进入内边距
             val id = String(body, p, 4, Charsets.ISO_8859_1)
-            if (!id.matches(Regex("^[A-Z0-9]{4}$"))) break
+            if (!id.matches(FRAME_ID)) break
             val size = if (major == 4) syncsafe(body, p + 4) else be32(body, p + 4)
             if (size <= 0 || p + 10 + size > body.size) break
-            val frame = body.copyOfRange(p + 10, p + 10 + size)
-            when {
-                // TXXX 必须排在通用 `T` 分支前面：它的帧体是「编码 + 描述符 + 0 + 值」，
-                // 被 parseText 当成普通文本会连描述符一起读进来
-                id == "TXXX" -> parseUserText(frame)?.let { (desc, value) -> userTexts[desc] = value }
-                id == "USLT" -> lyrics = parseLyrics(frame) ?: lyrics
-                id == "APIC" -> parsePicture(frame)?.let { pictures += it }
-                id == "COMM" -> parseComment(frame)?.let { fields.putIfAbsent("COMM", it) }
-                id.startsWith("T") -> parseText(frame)?.let { fields.putIfAbsent(id, it) }
+            val frameEnd = p + 10 + size
+            // 完整帧字节（帧头 + 帧体），未解码时原样透传
+            val raw = body.copyOfRange(p, frameEnd)
+            val formatFlags = body[p + 9].toInt() and 0xFF
+            if (isCompressedOrEncrypted(major, formatFlags)) {
+                // 帧体是压缩/加密后的数据，**绝不能**按文本解码
+                rawFrames += RawFrame(id, raw, major, formatFlags)
+            } else {
+                val frame = payloadOf(raw, size, major, formatFlags)
+                val handled =
+                    when {
+                        // TXXX 必须排在通用 `T` 分支前面：它的帧体是「编码 + 描述符 + 0 + 值」，
+                        // 被 parseText 当成普通文本会连描述符一起读进来
+                        id == "TXXX" ->
+                            parseUserText(frame)?.let { (desc, value) ->
+                                userTexts[desc] = value
+                                true
+                            } ?: false
+                        id == "USLT" ->
+                            parseLyrics(frame)?.let {
+                                lyrics = it
+                                true
+                            } ?: false
+                        id == "APIC" ->
+                            parsePicture(frame)?.let {
+                                pictures += it
+                                true
+                            } ?: false
+                        id == "COMM" ->
+                            parseComment(frame)?.let {
+                                comments += it
+                                true
+                            } ?: false
+                        id.startsWith("T") ->
+                            parseText(frame)?.let {
+                                fields.putIfAbsent(id, it)
+                                true
+                            } ?: false
+                        else -> false
+                    }
+                // 解析不出来（编码非法 / 帧体残缺）与本来就不认识的帧一律原样留着，
+                // 重建时再按「这次有没有重写同 ID 的帧」决定要不要写回
+                if (!handled) rawFrames += RawFrame(id, raw, major, formatFlags)
             }
-            p += 10 + size
+            p = frameEnd
+        }
+        // 「主注释」= 没有描述符的那条：读取侧仍按 fields["COMM"] 取注释。
+        // 带描述符的（iTunNORM 等）只留在 comments 里，不会被当成用户注释显示。
+        comments.firstOrNull { it.description.isEmpty() }?.text?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            fields["COMM"] = it
         }
         val total = HEADER_SIZE + declared
         return Tag(
@@ -207,7 +300,50 @@ object Id3v2 {
             pictures = pictures,
             totalSize = total,
             userTexts = userTexts,
+            rawFrames = rawFrames,
+            comments = comments,
         )
+    }
+
+    /** 帧 ID 的形状：四个大写字母/数字。 */
+    private val FRAME_ID = Regex("^[A-Z0-9]{4}$")
+
+    /** 帧是否带压缩（0.8/0.4 两种版本的位置不同）或加密标志。 */
+    private fun isCompressedOrEncrypted(
+        major: Int,
+        formatFlags: Int,
+    ): Boolean =
+        if (major == 4) {
+            (formatFlags and 0x0C) != 0 // 0x08 压缩、0x04 加密
+        } else {
+            (formatFlags and 0xC0) != 0 // 0x80 压缩、0x40 加密
+        }
+
+    /**
+     * 帧体前面附加字段的长度：分组标识 1 字节，2.4 的数据长度指示再 4 字节。
+     *
+     * 压缩帧不走这里（帧体整个透传），所以 2.3 的「解压后长度」字段不用处理。
+     */
+    private fun bodyPrefix(
+        major: Int,
+        formatFlags: Int,
+    ): Int {
+        val grouped = if (major == 4) (formatFlags and 0x40) != 0 else (formatFlags and 0x20) != 0
+        val dataLength = major == 4 && (formatFlags and 0x01) != 0
+        return (if (grouped) 1 else 0) + (if (dataLength) 4 else 0)
+    }
+
+    /** 剥掉分组标识 / 数据长度指示，取出真正的帧体。 */
+    private fun payloadOf(
+        raw: ByteArray,
+        size: Int,
+        major: Int,
+        formatFlags: Int,
+    ): ByteArray {
+        val skip = bodyPrefix(major, formatFlags)
+        if (skip <= 0) return raw.copyOfRange(HEADER_SIZE, raw.size)
+        val from = HEADER_SIZE + minOf(skip, size)
+        return raw.copyOfRange(from, raw.size)
     }
 
     /**
@@ -247,12 +383,28 @@ object Id3v2 {
         return text?.trimEnd()?.takeIf { it.isNotBlank() }
     }
 
-    private fun parseComment(frame: ByteArray): String? {
+    /**
+     * 解析 `COMM` 帧体：`编码 + 语言(3) + 描述 + 0 + 文本`。
+     *
+     * 描述符必须保留：`iTunNORM` / `iTunSMPB` 这类帧都靠它区分，
+     * 统一成空描述符会让它们在写回后互相覆盖，也会把机器数据当成用户注释显示。
+     */
+    private fun parseComment(frame: ByteArray): Comment? {
         if (frame.size < 5) return null
         val encoding = frame[0].toInt() and 0xFF
-        var p = 4
-        p = skipTerminated(frame, p, encoding)
-        return decodeText(encoding, frame, p)?.trim()?.takeIf { it.isNotEmpty() }
+        if (encoding !in 0..3) return null
+        val language = String(frame, 1, 3, Charsets.ISO_8859_1)
+        val descEnd = terminatorEnd(frame, 4, encoding)
+        val description = decodeText(encoding, frame, 4, descEnd).orEmpty()
+        val step = if (encoding == 1 || encoding == 2) 2 else 1
+        val textStart = (descEnd + step).coerceAtMost(frame.size)
+        val text = decodeText(encoding, frame, textStart).orEmpty()
+        if (text.isEmpty() && description.isEmpty()) return null
+        return Comment(
+            language = if (language.length == 3) language else "XXX",
+            description = description,
+            text = text,
+        )
     }
 
     private fun parsePicture(frame: ByteArray): Picture? {
@@ -330,6 +482,9 @@ object Id3v2 {
      *   ReplayGain 的四个键走这里（`REPLAYGAIN_TRACK_GAIN` 等）。
      *   值传 null 或空串表示不写该帧；**删除已有帧是调用方的事**，
      *   因为 `build` 只负责构造，不知道原标签里有什么。
+     * @param comments 原标签里的 `COMM` 帧（按描述符区分），原样写回；
+     *   [comment] 非空时替换掉其中**空描述符**的那条。
+     * @param rawFrames 未解码帧的原始字节，原样透传（见 [rawFrameBytes]）。
      */
     fun build(
         version: Int,
@@ -339,14 +494,16 @@ object Id3v2 {
         pictures: List<Picture> = emptyList(),
         padding: Int = 1024,
         userTexts: Map<String, String?> = emptyMap(),
+        comments: List<Comment> = emptyList(),
+        rawFrames: List<RawFrame> = emptyList(),
     ): ByteArray {
         val major = if (version == 4) 4 else 3
         val encoding = if (major == 4) 3 else 1
         val frames = java.io.ByteArrayOutputStream()
         for ((id, value) in values) {
             val text = value?.trim().orEmpty()
-            if (text.isEmpty() || !id.matches(Regex("^[A-Z0-9]{4}$"))) continue
-            // COMM 的帧体不是纯文本（多 3 字节语言码），由 comment 参数单独写
+            if (text.isEmpty() || !id.matches(FRAME_ID)) continue
+            // COMM 的帧体不是纯文本（多 3 字节语言码 + 描述），由下面单独写
             if (id == "COMM") continue
             frames.write(frameBytes(major, id, textFrameBody(encoding, text)))
         }
@@ -359,11 +516,32 @@ object Id3v2 {
         lyrics?.takeIf { it.isNotBlank() }?.let {
             frames.write(frameBytes(major, "USLT", lyricsBody(encoding, it)))
         }
-        comment?.takeIf { it.isNotBlank() }?.let {
-            frames.write(frameBytes(major, "COMM", commentBody(encoding, it)))
+        // 多条 COMM 全部写回：带描述符的（iTunNORM / iTunSMPB）各占一帧，
+        // comment 参数只覆盖「空描述符」那条（就是界面上的「注释」）
+        val outgoing = comments.toMutableList()
+        comment?.takeIf { it.isNotBlank() }?.let { text ->
+            val index = outgoing.indexOfFirst { it.description.isEmpty() }
+            if (index >= 0) {
+                outgoing[index] = Comment(outgoing[index].language, "", text)
+            } else {
+                outgoing += Comment("XXX", "", text)
+            }
+        }
+        for (c in outgoing) {
+            if (c.text.isBlank()) continue
+            frames.write(frameBytes(major, "COMM", commentBody(encoding, c.language, c.description, c.text)))
         }
         for (picture in pictures) {
             frames.write(frameBytes(major, "APIC", pictureBody(encoding, picture)))
+        }
+        // 未解码帧原样透传。这次重写过的帧 ID 不能再透传一份，否则会出现重复帧：
+        // 文本帧以 values 的键为准，TXXX/USLT/APIC 由上面各自的结构重建。
+        val rebuilt = HashSet<String>(values.keys.filter { it != "COMM" })
+        rebuilt += listOf("TXXX", "USLT", "APIC")
+        if (outgoing.any { it.text.isNotBlank() }) rebuilt += "COMM"
+        for (frame in rawFrames) {
+            if (frame.id in rebuilt) continue
+            frames.write(rawFrameBytes(frame, major))
         }
         val frameBytes = frames.toByteArray()
         val bodySize = frameBytes.size + padding
@@ -382,13 +560,44 @@ object Id3v2 {
         major: Int,
         id: String,
         body: ByteArray,
+        statusFlags: Int = 0,
     ): ByteArray {
         val out = java.io.ByteArrayOutputStream(HEADER_SIZE + body.size)
         out.write(id.toByteArray(Charsets.ISO_8859_1))
         out.write(if (major == 4) syncsafeBytes(body.size) else be32Bytes(body.size))
-        out.write(ByteArray(2)) // 帧标志
+        out.write(statusFlags and 0xFF)
+        out.write(0) // 格式标志：重写的帧不带压缩/加密/分组
         out.write(body)
         return out.toByteArray()
+    }
+
+    /**
+     * 透传一个未解码帧。
+     *
+     * 版本相同：**原字节照抄**，帧头、状态/格式标志、帧体都不碰。
+     *
+     * 版本不同：只能重建帧头 ——
+     * - 帧体本身与版本无关（`PRIV` / `UFID` / `POPM` 等），仍是原样字节；
+     * - 状态标志（标签/文件变更保留、只读）在 2.3 与 2.4 里相差一位，需要平移；
+     * - 但压缩/加密/分组/数据长度指示这些**格式**标志的语义与版本强绑定
+     *   （例如 2.3 的压缩帧体以 4 字节大端解压长度开头，2.4 改成同步安全整数并要置
+     *   长度指示位），改帧头会直接破坏帧体，因此拒绝整标签写入。
+     */
+    private fun rawFrameBytes(
+        frame: RawFrame,
+        major: Int,
+    ): ByteArray {
+        if (frame.major == major) return frame.bytes
+        if (frame.formatFlags != 0) {
+            throw IllegalStateException(
+                "ID3v2.${frame.major} 转 ID3v2.$major 时无法透传帧 ${frame.id}" +
+                    "（带压缩/加密/分组标志），已拒绝写入以免丢帧",
+            )
+        }
+        val body = frame.bytes.copyOfRange(HEADER_SIZE, frame.bytes.size)
+        val status = frame.bytes[8].toInt() and 0xFF
+        val mapped = if (major == 4) status shr 1 else (status shl 1) and 0xFF
+        return frameBytes(major, frame.id, body, mapped)
     }
 
     private fun textFrameBody(
@@ -411,13 +620,19 @@ object Id3v2 {
      * 与 `TXXX` 的区别就是多了 3 字节语言码。**不能当普通文本帧写**：
      * `parseComment` 会跳过语言码与描述，写成纯文本时读回来是空串，
      * 走手写写入器的容器（DFF、AAC 裸流、带 ID3v2 的 TTA）会直接回读校验失败。
+     *
+     * 语言与描述符按原值写回：`iTunNORM` / `iTunSMPB` 靠描述符区分，
+     * 统一成 `XXX` / 空会在多条 COMM 时互相覆盖。
      */
     private fun commentBody(
         encoding: Int,
+        language: String,
+        description: String,
         text: String,
     ): ByteArray =
         byteArrayOf(encoding.toByte()) +
-            "XXX".toByteArray(Charsets.ISO_8859_1) +
+            language.padEnd(3).take(3).toByteArray(Charsets.ISO_8859_1) +
+            encodeText(encoding, description) +
             terminator(encoding) +
             encodeText(encoding, text)
 

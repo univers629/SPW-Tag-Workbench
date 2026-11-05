@@ -82,6 +82,41 @@ internal data class HostHookPoints(
             )
 
         /**
+         * 1.19.3（Steam 渠道）的**标题栏**点位，由结构发现实测得到。
+         *
+         * 采信依据：本机 8 次会话的 `titlebar: 发现成功 …` 结果完全一致，
+         * 且 2026-11-05 用 [TitlebarDiscovery.discover] 对同一工件（`app\ffmpeg-x64.dll`，
+         * 111,314,231 字节）复跑，得到 `inClass` / 6 个有序兄弟 / `quickIndex=4` / control 三处签名。
+         *
+         * 命中本表时**完全跳过 111 MB 工件的全量扫描**（实测省 1.2~1.9 s）。
+         * 表只对**同一工件**（`artifactSize` 相等）生效：同版本号但重新打包的工件
+         * （MS 渠道、热修包）大小不同，会退回结构发现，不会用错点位。
+         */
+        val TITLEBAR_V1_19_3 =
+            TitlebarPoint(
+                artifactSize = 111_314_231L,
+                inClass = "androidx/compose/ui/ઈ",
+                control =
+                    TitlebarDiscovery.HostMethod(
+                        owner = "com/xuncorp/voxzen/ui/component/ԩ",
+                        name = "Ϳ",
+                        descriptor = TitlebarDiscovery.CAPTION,
+                    ),
+                entries =
+                    listOf(
+                        "androidx/compose/ui/Ǯ",
+                        "androidx/compose/ui/Ԇ",
+                        "androidx/compose/ui/ҫ",
+                        "androidx/compose/ui/ݕ",
+                        "androidx/compose/ui/ϫ",
+                        "androidx/compose/ui/ݏ",
+                    ).map { owner ->
+                        TitlebarDiscovery.HostMethod(owner, "Ϳ", "(Landroidx/compose/runtime/Composer;I)V")
+                    },
+                quickIndex = 4,
+            )
+
+        /**
          * 未知版本的回退表：取**最新已测**点位。
          *
          * 宿主小版本升级常常不改混淆名，沿用最近一次实测值的命中率高于任何猜测。
@@ -139,5 +174,80 @@ internal data class HostHookPoints(
                 V1_19_3 -> "1.19.3"
                 else -> "unknown"
             }
+
+        /**
+         * 已测版本的**工件指纹**：宿主 jar 的字节数。
+         *
+         * 只收录真正量过的版本；`null` 表示「这个版本只验证过版本号」，
+         * 维持旧行为（不做工件比对）。用大小而不是散列：工件有 111 MB，
+         * 启动路径上不能为了校验去算哈希。
+         */
+        fun expectedArtifactSize(raw: String?): Long? =
+            when (forVersion(raw)) {
+                V1_19_3 -> TITLEBAR_V1_19_3.artifactSize
+                else -> null
+            }
+
+        /**
+         * 静态点位是否**对这台宿主**可信：版本已实测，且（有指纹时）工件大小一致。
+         *
+         * 版本号相同但工件不同（其它渠道、热修包）时返回 false，调用方必须退回
+         * 「建索引 + 运行时校验」这条慢路径，而不是继续用静态值。
+         */
+        fun trustedForThisHost(
+            raw: String?,
+            artifactSize: Long?,
+        ): Boolean {
+            if (!isTested(raw)) return false
+            val expected = expectedArtifactSize(raw) ?: return true
+            return artifactSize != null && artifactSize == expected
+        }
+
+        /**
+         * 已测工件的**标题栏**点位；工件大小对不上时返回 null。
+         *
+         * 命中即可完全跳过宿主工件的全量扫描（本机实测 1.2~1.9 秒）。
+         */
+        fun titlebarFor(
+            raw: String?,
+            artifactSize: Long?,
+        ): TitlebarPoint? {
+            if (!isTested(raw)) return null
+            val v = HostVersion.parse(raw)
+            if (v.size < 3 || v[0] != 1 || v[1] != 19 || v[2] != 3) return null
+            val point = TITLEBAR_V1_19_3
+            return if (artifactSize != null && artifactSize == point.artifactSize) point else null
+        }
     }
+}
+
+/**
+ * 一个已测工件的标题栏点位（结构发现结果的固化形式）。
+ *
+ * 与 [HostHookPoints] 里的其它点位一样按版本维护，但额外带 [artifactSize]：
+ * 标题栏点位的推导链更长（控件 → 调用方 → Row → 兄弟顺序），
+ * 一旦宿主重新打包，用旧值的代价是「按钮挂在错误的兄弟后面」，
+ * 因此这里宁可退回扫描，也不跨工件复用。
+ */
+internal data class TitlebarPoint(
+    /** 推导该点位时所用宿主工件的字节数。 */
+    val artifactSize: Long,
+    /** 标题栏这一排所在类（**内部名**，Hook 的 `className`/`inClass` 用 JVM 名）。 */
+    val inClass: String,
+    /** 宿主原生图标按钮控件的委托方法。 */
+    val control: TitlebarDiscovery.HostMethod,
+    /** 这一排的有序兄弟（组合顺序即从左到右）。 */
+    val entries: List<TitlebarDiscovery.HostMethod>,
+    /** [entries] 里宿主 Quick 按钮的下标。 */
+    val quickIndex: Int,
+) {
+    /** 还原成结构发现的产物，交给 [TitlebarHost] 走同一条绑定路径。 */
+    fun sites(): TitlebarDiscovery.Sites =
+        TitlebarDiscovery.Sites(
+            inClass = inClass,
+            control = control,
+            entries = entries,
+            quick = entries.getOrElse(quickIndex) { entries.last() },
+            quickIndex = quickIndex,
+        )
 }

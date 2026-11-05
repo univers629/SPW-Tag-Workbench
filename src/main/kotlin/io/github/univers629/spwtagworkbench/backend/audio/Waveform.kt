@@ -24,6 +24,13 @@ object Waveform {
     private const val BASS_STREAM_DECODE = 0x200000
     private const val BASS_UNICODE = 0x80000000.toInt()
     private const val BASS_POS_BYTE = 0
+
+    /**
+     * 单次读取的**采样数**上限（不是字节数）。
+     *
+     * 一个 Float 采样占 4 字节，而 `BASS_ChannelGetData` 的长度参数是**字节数**，
+     * 传参时必须 `× 4`：直接传采样数只会填满 1/4 缓冲，调用次数凭空多 4 倍。
+     */
     private const val MAX_READ_SAMPLES = 8192
 
     /**
@@ -70,6 +77,7 @@ object Waveform {
             val framesPerBucket = max(1L, totalFrames / buckets)
             val out = FloatArray(buckets)
 
+            // bufferSize 是**采样数**：FloatArray 的槽位，每槽 4 字节
             val bufferSize = minOf(MAX_READ_SAMPLES.toLong(), (framesPerBucket * channels).coerceAtLeast(1L)).toInt()
             val buffer = FloatArray(bufferSize)
 
@@ -79,8 +87,11 @@ object Waveform {
             var peak = 0f
 
             while (bucket < buckets) {
-                val got = api.BASS_ChannelGetData(handle, buffer, bufferSize)
+                // `BASS_ChannelGetData` 的第三个参数是**字节数**，不是采样数：
+                // 传 bufferSize 只会填满 1/4 缓冲（每采样 4 字节），调用次数×4。
+                val got = api.BASS_ChannelGetData(handle, buffer, bufferSize * 4)
                 if (got <= 0) break
+                // got 是字节数 → 实际填进来的 Float 采样数（桶推进仍按帧计数，语义不变）
                 val samples = got / 4
                 var i = 0
                 while (i < samples && bucket < buckets) {

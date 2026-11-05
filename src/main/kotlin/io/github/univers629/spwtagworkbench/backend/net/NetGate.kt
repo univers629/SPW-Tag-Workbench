@@ -5,8 +5,10 @@ package io.github.univers629.spwtagworkbench.backend.net
 
 import io.github.univers629.spwtagworkbench.core.Diag
 import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * 全局网络闸门。
@@ -38,6 +40,9 @@ object NetGate {
     /** 硬上限：绝对不允许超过这个值。 */
     const val PEAK_LIMIT = 16
 
+    /** 等待许可的轮询时间片：太短空转费 CPU，太长取消响应迟钝。 */
+    private const val ACQUIRE_POLL_MS = 25L
+
     private val permits = Semaphore(MAX_CONCURRENT, true)
 
     private val inFlight = AtomicInteger(0)
@@ -48,14 +53,28 @@ object NetGate {
     /**
      * 在闸门内执行一次网络操作。
      *
-     * 这里是**阻塞式**获取许可：调用方都在 `Dispatchers.IO` 上，
-     * 短暂阻塞一个 IO 线程换取全局并发可控，比让 20 个请求同时打出去划算。
+     * 获取许可**可取消**：不再用阻塞的 `acquire()`，改成 `tryAcquire(时间片)` 轮询，
+     * 每个时间片检查一次取消信号。
+     *
+     * 为什么必须改：协程取消**不会中断阻塞线程**，被取消的协程原本会一直卡在
+     * `acquire()` 里，拿到许可后还要把一个早已没人要的请求完整跑完（既占并发又占
+     * IO 线程），外层 `withTimeoutOrNull` 也拦不住它。
+     *
+     * @param isActive 取消判据，默认恒为 `true`（既有调用点行为不变）。
+     *   协程侧传入 `{ coroutineContext.isActive }` 之类的判据后，排队等待才真正可放弃。
+     * @throws CancellationException 等待期间被取消，或拿到许可时判据已失效
+     *   （此时许可**已释放**，不会泄漏，也不会执行 block）。
      */
-    fun <T> run(block: () -> T): T {
-        val waitStart = System.nanoTime()
-        permits.acquire()
-        val waited = (System.nanoTime() - waitStart) / 1_000_000
-        if (waited > 50) totalWaitMs.addAndGet(waited)
+    fun <T> run(
+        isActive: () -> Boolean = { true },
+        block: () -> T,
+    ): T {
+        acquire(isActive)
+        // 排队期间可能已经被取消：立刻核对，无效就归还许可，绝不白跑一次请求。
+        if (!isActive()) {
+            permits.release()
+            throw CancellationException("网络请求已取消：拿到许可时已失效")
+        }
 
         val now = inFlight.incrementAndGet()
         peakSeen.updateAndGet { prev -> maxOf(prev, now) }
@@ -65,6 +84,32 @@ object NetGate {
         } finally {
             inFlight.decrementAndGet()
             permits.release()
+        }
+    }
+
+    /**
+     * 可取消地获取一个许可。
+     *
+     * `tryAcquire` 每次最多等 [ACQUIRE_POLL_MS]，超时就回到循环顶部重新核对判据；
+     * 因此最坏多花一个时间片就能停下，而不是无限期阻塞。
+     * 线程被 `interrupt()` 时 `tryAcquire` 抛 `InterruptedException`（抛出时中断标志
+     * 已被清除），一律按取消处理。
+     */
+    private fun acquire(isActive: () -> Boolean) {
+        val waitStart = System.nanoTime()
+        while (true) {
+            if (!isActive()) throw CancellationException("网络请求已取消：等待许可时已失效")
+            val acquired =
+                try {
+                    permits.tryAcquire(ACQUIRE_POLL_MS, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    throw CancellationException("网络请求被中断")
+                }
+            if (acquired) {
+                val waited = (System.nanoTime() - waitStart) / 1_000_000
+                if (waited > 50) totalWaitMs.addAndGet(waited)
+                return
+            }
         }
     }
 

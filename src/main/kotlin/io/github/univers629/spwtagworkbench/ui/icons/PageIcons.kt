@@ -4,8 +4,10 @@
 package io.github.univers629.spwtagworkbench.ui.icons
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -68,31 +70,43 @@ fun IconSpectrum(
     }
 }
 
-/** 打轴：穿过中轴的波形折线。 */
+/** 打轴折线的归一化顶点 (x, y)。坐标与尺寸无关，放文件级避免每帧新建。 */
+private val TIMELINE_POINTS =
+    listOf(
+        0.14f to 0.50f,
+        0.24f to 0.50f,
+        0.32f to 0.26f,
+        0.42f to 0.74f,
+        0.52f to 0.34f,
+        0.62f to 0.66f,
+        0.72f to 0.50f,
+        0.86f to 0.50f,
+    )
+
+/**
+ * 打轴：穿过中轴的波形折线。
+ *
+ * `drawWithCache`：路径只在尺寸变化时重建一次，绘制阶段只有一次 `drawPath`；
+ * 原来的写法每一帧都 `new Path` + `listOf(8 个 Pair)`。
+ */
 @Composable
 fun IconTimeline(
     color: Color,
     modifier: Modifier = Modifier,
 ) {
-    Canvas(modifier) {
-        val s = minOf(size.width, size.height)
-        val points = listOf(
-            0.14f to 0.50f,
-            0.24f to 0.50f,
-            0.32f to 0.26f,
-            0.42f to 0.74f,
-            0.52f to 0.34f,
-            0.62f to 0.66f,
-            0.72f to 0.50f,
-            0.86f to 0.50f,
-        )
-        val path = Path().apply {
-            points.forEachIndexed { index, (px, py) ->
-                if (index == 0) moveTo(s * px, s * py) else lineTo(s * px, s * py)
-            }
-        }
-        drawPath(path = path, color = color, style = Stroke(width = s * STROKE, cap = StrokeCap.Round))
-    }
+    Spacer(
+        modifier.drawWithCache {
+            val s = minOf(size.width, size.height)
+            val path =
+                Path().apply {
+                    TIMELINE_POINTS.forEachIndexed { index, (px, py) ->
+                        if (index == 0) moveTo(s * px, s * py) else lineTo(s * px, s * py)
+                    }
+                }
+            val stroke = Stroke(width = s * STROKE, cap = StrokeCap.Round)
+            onDrawBehind { drawPath(path = path, color = color, style = stroke) }
+        },
+    )
 }
 
 /** 信息：圆环 + 中间一个小写 i（详情页通用图标）。 */
@@ -205,62 +219,99 @@ fun IconArtist(
 
 // ── 工具栏图标 ──────────────────────────────────────────────────────────────
 
+/** 日志三行的纵向位置（归一化）。 */
+private val LOG_ROWS = floatArrayOf(0.34f, 0.50f, 0.66f)
+
 /**
  * 日志：带圆点的清单（dot-list，无外框）。
  *
  * 与歌词图标区分：歌词是描边外框 + 无圆点文字线，日志是无外框 + 每行一个圆点。
+ *
+ * `drawWithCache`：圆点圆心与横线路径在尺寸变化时算一次，绘制阶段不再 `listOf`。
  */
 @Composable
 fun IconLog(
     color: Color,
     modifier: Modifier = Modifier,
 ) {
-    Canvas(modifier) {
-        val s = minOf(size.width, size.height)
-        listOf(0.34f, 0.50f, 0.66f).forEach { y ->
-            drawCircle(color = color, radius = s * 0.055f, center = Offset(s * 0.24f, s * y))
-            drawLine(
-                color = color,
-                start = Offset(s * 0.40f, s * y),
-                end = Offset(s * 0.80f, s * y),
-                strokeWidth = s * STROKE,
-                cap = StrokeCap.Round,
-            )
-        }
-    }
+    Spacer(
+        modifier.drawWithCache {
+            val s = minOf(size.width, size.height)
+            val dotRadius = s * 0.055f
+            val centers = FloatArray(LOG_ROWS.size * 2)
+            val lines = Path()
+            LOG_ROWS.forEachIndexed { i, y ->
+                centers[i * 2] = s * 0.24f
+                centers[i * 2 + 1] = s * y
+                lines.moveTo(s * 0.40f, s * y)
+                lines.lineTo(s * 0.80f, s * y)
+            }
+            val stroke = Stroke(width = s * STROKE, cap = StrokeCap.Round)
+            onDrawBehind {
+                var i = 0
+                while (i < centers.size) {
+                    drawCircle(
+                        color = color,
+                        radius = dotRadius,
+                        center = Offset(centers[i], centers[i + 1]),
+                    )
+                    i += 2
+                }
+                drawPath(path = lines, color = color, style = stroke)
+            }
+        },
+    )
 }
 
-/** 曲库：描边外框 + 左侧竖分隔 + 三条书目线。 */
+/** 书目线 (y, 终点 x)，归一化。 */
+private val LIBRARY_ROWS = listOf(0.34f to 0.78f, 0.50f to 0.72f, 0.66f to 0.78f)
+
+/**
+ * 曲库：描边外框 + 左侧竖分隔 + 三条书目线。
+ *
+ * `drawWithCache`：外框几何与三条书目线在尺寸变化时算一次，绘制阶段不再 `listOf`。
+ */
 @Composable
 fun IconLibrary(
     color: Color,
     modifier: Modifier = Modifier,
 ) {
-    Canvas(modifier) {
-        val s = minOf(size.width, size.height)
-        drawRoundRect(
-            color = color,
-            topLeft = Offset(s * FRAME_LEFT, s * FRAME_TOP),
-            size = Size(s * FRAME_W, s * FRAME_H),
-            cornerRadius = CornerRadius(s * FRAME_RADIUS, s * FRAME_RADIUS),
-            style = Stroke(width = s * STROKE),
-        )
-        drawLine(
-            color = color,
-            start = Offset(s * 0.38f, s * FRAME_TOP),
-            end = Offset(s * 0.38f, s * (FRAME_TOP + FRAME_H)),
-            strokeWidth = s * STROKE,
-        )
-        listOf(0.34f to 0.78f, 0.50f to 0.72f, 0.66f to 0.78f).forEach { (y, to) ->
-            drawLine(
-                color = color,
-                start = Offset(s * 0.50f, s * y),
-                end = Offset(s * to, s * y),
-                strokeWidth = s * STROKE,
-                cap = StrokeCap.Round,
-            )
-        }
-    }
+    Spacer(
+        modifier.drawWithCache {
+            val s = minOf(size.width, size.height)
+            val strokeWidth = s * STROKE
+            val stroke = Stroke(width = strokeWidth)
+            val frameTopLeft = Offset(s * FRAME_LEFT, s * FRAME_TOP)
+            val frameSize = Size(s * FRAME_W, s * FRAME_H)
+            val frameRadius = CornerRadius(s * FRAME_RADIUS, s * FRAME_RADIUS)
+            val dividerX = s * 0.38f
+            val dividerTop = s * FRAME_TOP
+            val dividerBottom = s * (FRAME_TOP + FRAME_H)
+            val rows = Path()
+            LIBRARY_ROWS.forEach { (y, to) ->
+                rows.moveTo(s * 0.50f, s * y)
+                rows.lineTo(s * to, s * y)
+            }
+            val rowStroke = Stroke(width = strokeWidth, cap = StrokeCap.Round)
+            onDrawBehind {
+                drawRoundRect(
+                    color = color,
+                    topLeft = frameTopLeft,
+                    size = frameSize,
+                    cornerRadius = frameRadius,
+                    style = stroke,
+                )
+                // 竖分隔线保持默认平头端帽（与原实现一致）
+                drawLine(
+                    color = color,
+                    start = Offset(dividerX, dividerTop),
+                    end = Offset(dividerX, dividerBottom),
+                    strokeWidth = strokeWidth,
+                )
+                drawPath(path = rows, color = color, style = rowStroke)
+            }
+        },
+    )
 }
 
 /**

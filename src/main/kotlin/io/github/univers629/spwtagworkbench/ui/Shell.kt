@@ -31,6 +31,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -147,7 +148,7 @@ fun HostPassthrough() {
     // 这里不能 try/catch 包住下面的 composable 调用（Compose 编译器不支持），
     // 所以只记次数；组合真出错时宿主会吞掉异常，看门狗看到「进过组合但没存活」
     // 就按失败处理。
-    ShellState.replaceInvocations += 1
+    ShellState.markReplaceInvocation()
 
     // 声明「宿主内容已由替换体接管」——透明底的判据之一。
     // 用 DisposableEffect 而不是裸赋值：离开组合时清位，
@@ -165,7 +166,14 @@ fun HostPassthrough() {
         }
     }
 
-    RetainedHostContent(hidden = ShellState.onScreen) { AppNavigation() }
+    // **onScreen 用 derivedStateOf 收窄**。
+    //
+    // `ShellState.onScreen` 读的是 `progress`，而 progress 由展开 / 收起动画逐帧写。
+    // 直接在组合阶段读它，等于每帧重启一次替换体的组合 —— 宿主内容因此跟着
+    // 每帧重启组合。这里只在「是否占屏」这个布尔值真的翻转时才重组。
+    val hostOnScreen by remember { derivedStateOf { ShellState.onScreen } }
+
+    RetainedHostContent(hidden = hostOnScreen) { AppNavigation() }
     // 存活标记放在最后：整个组合体走完才置位。
     // 中途抛异常则不置位，看门狗会关掉替换、让宿主自绘。
     SideEffect { ShellState.replaceAlive = true }
@@ -203,7 +211,10 @@ fun PluginOverlay() {
     val palette = rememberHostPalette()
     // 日志面板的显示状态。用 remember 而非 ShellState：它只是浮层里的一层遮罩
     var logOpen by remember { mutableStateOf(false) }
-    val onScreen = ShellState.onScreen
+    // **别在组合阶段直接读 progress**：它由下面的动画逐帧写，
+    // 直接读等于每一帧都把整个浮层重组一遍。derivedStateOf 只在
+    // 「是否占屏」翻转时通知，展开 / 收起各一次。
+    val onScreen by remember { derivedStateOf { ShellState.onScreen } }
     // 材质主题下页面底色是透明的，只有宿主内容确实由替换体隐藏时才能这样叠上去；
     // 替换体未接管就画透明页面，两套界面会互相穿透。
     val canPresent = !palette.material || ShellState.hostContentTakenOver
@@ -370,14 +381,13 @@ private fun pageBackground(
 private fun WideView(onOpenLog: () -> Unit) {
     // 展开 / 收起动画由外层 [PluginOverlay] 驱动，这里只读结果 ——
     // 放在本组件里会让渲染与 progress 互为前提（见 PluginOverlay 的说明）。
-    val progress = ShellState.progress
+    //
+    // **progress 一律延迟到绘制阶段读**（下面的 drawWithContent 与 graphicsLayer）。
+    // 在组合阶段读它，动画期间每帧都会重组整棵宽视图。
     val anchor = remember { SpaceMetrics.anchor() ?: SpaceMetrics.fab() }
     var selfOrigin by remember { mutableStateOf(Offset.Zero) }
     var libraryOpen by remember { mutableStateOf(false) }
     var sourcesOpen by remember { mutableStateOf(false) }
-
-    // 内容透明度自展开一开始就跟着变化，不再有 0→0.45 期间 alpha 恒定 0.35 的死区
-    val damping = progress.coerceIn(0f, 1f)
 
     Box(
         modifier =
@@ -386,6 +396,7 @@ private fun WideView(onOpenLog: () -> Unit) {
                 .clipToBounds()
                 .onGloballyPositioned { selfOrigin = it.positionInWindow() }
                 .drawWithContent {
+                    val progress = ShellState.progress
                     val a = anchor
                     if (progress >= 0.999f || a == null) {
                         Diag.logOnce("clip-off", "clip OFF progress=$progress anchor=$a")
@@ -440,7 +451,9 @@ private fun WideView(onOpenLog: () -> Unit) {
                     Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .graphicsLayer { alpha = 0.35f + 0.65f * damping },
+                        // 透明度同样在图形层里读进度：内容自展开一开始就跟着变化，
+                        // 不再有 0→0.45 期间 alpha 恒定 0.35 的死区。
+                        .graphicsLayer { alpha = 0.35f + 0.65f * ShellState.progress.coerceIn(0f, 1f) },
             ) {
                 WideToolbar(
                     libraryOpen = libraryOpen,

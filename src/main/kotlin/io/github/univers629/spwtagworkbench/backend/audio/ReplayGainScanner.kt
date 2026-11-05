@@ -44,8 +44,16 @@ object ReplayGainScanner {
         val channels: Int = 0,
         val sampleRate: Int = 0,
         val durationMs: Long = 0L,
-        /** 失败原因；成功时为 null。 */
+        /** 失败原因；成功时为 null。取消时也带一条可读原因。 */
         val error: String? = null,
+        /**
+         * 是否因**取消/超时**提前结束。
+         *
+         * 与「测量失败」区分开：取消不是音频或解码器有问题，
+         * 调用方不该据此判定曲目没有响度数据（下次还可以再测），
+         * 也不该把它当成错误弹给用户 —— 只把状态复位成「未测量」即可。
+         */
+        val cancelled: Boolean = false,
     ) {
         val ok: Boolean get() = error == null && !integratedLufs.isNaN()
 
@@ -54,6 +62,27 @@ object ReplayGainScanner {
 
         /** 按规范格式化峰值：`c.dddddd`。 */
         fun peakText(): String = formatPeak(peakLinear)
+
+        companion object {
+            /** 取消原因文本（不含「失败」字样，避免 UI 误报）。 */
+            const val CANCELLED = "测量已取消"
+
+            /** 取消/超时的结果：`cancelled = true`，不冒充测量失败。 */
+            fun cancelled(
+                path: String,
+                channels: Int = 0,
+                sampleRate: Int = 0,
+                decodedFrames: Long = 0L,
+            ): TrackScan =
+                TrackScan(
+                    path = path,
+                    channels = channels,
+                    sampleRate = sampleRate,
+                    durationMs = if (sampleRate > 0) decodedFrames * 1000L / sampleRate else 0L,
+                    error = CANCELLED,
+                    cancelled = true,
+                )
+        }
     }
 
     /**
@@ -81,16 +110,23 @@ object ReplayGainScanner {
      *
      * @param truePeak true 用 ITU-R BS.1770-4 的真实峰值（需重采样，约慢 4 倍）；
      *   false 用采样峰值 —— ReplayGain 标签惯例用后者，够用且快得多
-     * @param onProgress 进度回调，0..1；按已解码帧数估算
+     * @param isActive **取消点**：每解完一块就查一次，返回 false 即提前收尾。
+     *   解码循环是阻塞的（BASS 没有挂起点），外层的 `withTimeoutOrNull` 拦不住它，
+     *   超时/离开页面必须靠这个回调才能真的停下。
+     * @param onProgress 进度回调，0..1；按已解码帧数估算。
+     *   放在最后是为了让调用方继续用尾随 lambda（现有调用点都是这个写法）
      */
     fun scan(
         path: String,
         truePeak: Boolean = false,
+        isActive: () -> Boolean = { true },
         onProgress: (Float) -> Unit = {},
     ): TrackScan {
         if (path.isBlank()) return TrackScan(path = path, error = "路径为空")
         val file = File(path)
         if (!file.isFile) return TrackScan(path = path, error = "文件不存在")
+        // 还没打开解码器就被取消：不必再去碰文件
+        if (!isActive()) return TrackScan.cancelled(path)
 
         val bass = Spectrogram.bassOrNull()
             ?: return TrackScan(path = path, error = "BASS 解码器不可用（宿主未提供或初始化失败）")
@@ -127,6 +163,20 @@ object ReplayGainScanner {
                 while (true) {
                     val readBytes = bass.BASS_ChannelGetData(stream, buffer, buffer.size * 4)
                     if (readBytes <= 0) break
+                    // 取消点：整首歌的解码是最长的一段，且没有挂起点。
+                    // 到这里就停，已解码的帧照实带回去，方便判断「测了一半」。
+                    // 会话与流由 use / finally 关闭，取消路径不额外漏句柄。
+                    if (!isActive()) {
+                        Diag.log(
+                            "replaygain: 扫描已取消 ${file.name} 已解码 $decoded 帧",
+                        )
+                        return TrackScan.cancelled(
+                            path = path,
+                            channels = channels,
+                            sampleRate = sampleRate,
+                            decodedFrames = decoded,
+                        )
+                    }
                     val samples = readBytes / 4
                     val frames = samples / channels
                     if (frames <= 0) break

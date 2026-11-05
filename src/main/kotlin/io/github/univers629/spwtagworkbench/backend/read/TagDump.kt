@@ -3,9 +3,12 @@
 
 package io.github.univers629.spwtagworkbench.backend.read
 
+import androidx.compose.ui.graphics.ImageBitmap
 import io.github.univers629.spwtagworkbench.core.Diag
 import io.github.univers629.spwtagworkbench.core.Host
+import org.jaudiotagger.audio.AudioFile
 import org.jaudiotagger.audio.AudioFileIO
+import org.jaudiotagger.tag.Tag
 import org.jaudiotagger.tag.TagField
 import org.jaudiotagger.tag.id3.AbstractID3v2Tag
 import java.io.File
@@ -83,6 +86,24 @@ data class TagDump(
 object TagDumpReader {
     private val VALID_PICTURE_TYPES = 0..20
 
+    // ── 缩略图缓存 ──────────────────────────────────────────────────────────
+
+    /** 缩略图缓存容量：信息页一次最多展示几张图，16 张足够覆盖反复打开。 */
+    private const val THUMB_CACHE_MAX = 16
+
+    /**
+     * 缩略图 LRU 缓存（`accessOrder = true`，访问序即淘汰序）。
+     *
+     * 每张缩略图都要走 [Host.decodeImageSampled]（AWT 子采样解码），大图几十毫秒；
+     * 而同一首曲目反复打开信息页时图片字节完全没变，命中就不该再解码。
+     * key 用「路径 + 图片序号 + 字节长度」：后两者一起变化说明图片被换过，
+     * 旧条目自然失效，不必额外做失效通知。
+     *
+     * 值是有像素数据的位图（百 KB 级），所以必须**有界**；只缓存解码成功的结果，
+     * 失败不写真缓存，下次还能重试。
+     */
+    private val thumbCache = LinkedHashMap<String, ImageBitmap>(THUMB_CACHE_MAX, 0.75f, true)
+
     fun read(
         path: String,
         onStage: ((TagDump) -> Unit)? = null,
@@ -100,8 +121,14 @@ object TagDumpReader {
         var audio = AudioInfo()
         var sections = emptyList<TagSection>()
 
+        // jaudiotagger 的解析结果要留到后面复用：图片列表直接从同一个 tag 里取，
+        // 不再进 CoverStore.readPictures —— 那条路会重新 detect 容器、再把文件读一遍，
+        // 对「一次 dump」来说等于同一份标签解析了三次。
+        var parsedAudio: AudioFile? = null
         runCatching {
-            val parsed = AudioFileIO.read(file)
+            parsedAudio = AudioFileIO.read(file)
+            // 该容器没有 Reader 时 AudioFileIO 可能直接给 null（实测 .dff）
+            val parsed = parsedAudio ?: return@runCatching
             parsed.audioHeader?.let { header ->
                 durationMs = header.trackLength.toLong() * 1000L
                 sampleRate = runCatching { header.sampleRate.toIntOrNull() ?: 0 }.getOrDefault(0)
@@ -170,7 +197,8 @@ object TagDumpReader {
 
         val pictures =
             runCatching {
-                CoverStore.readPictures(path).mapIndexed { index, picture ->
+                // 图片只有一份来源，不再「ownSections 解析一遍、readPictures 再解析一遍」
+                picturesOf(path, kind, parsedAudio).mapIndexed { index, picture ->
                     val (width, height) = Host.imageSize(picture.bytes)
                     PictureInfo(
                         index = index,
@@ -182,7 +210,8 @@ object TagDumpReader {
                         width = width,
                         height = height,
                         valid = picture.type in VALID_PICTURE_TYPES,
-                        thumbnail = Host.decodeImageSampled(picture.bytes, 160),
+                        // 缩略图走有界缓存：同一张图的第二次打开不再解码
+                        thumbnail = thumbnailOf(path, index, picture.sizeBytes, picture.bytes),
                     )
                 }
             }.getOrDefault(emptyList())
@@ -343,6 +372,80 @@ object TagDumpReader {
         if (info.isEmpty()) return null
         val rows = info.map { (id, value) -> TagFieldRow(key = id, value = value) }
         return TagSection(title = "RIFF INFO", subtitle = "自研解析 · ${rows.size} fields", rows = rows)
+    }
+
+    /**
+     * 内嵌图片列表。
+     *
+     * **优先复用本次 dump 已经解析过的 tag**（[parsed]）：[AudioFileIO.read] 为了
+     * 音频参数与标签段已经把文件读了一遍，再走 [CoverStore.readPictures] 会让同一次
+     * dump 里同一份标签再解析一遍（那条路自己还要再 detect 一次容器）。
+     *
+     * 只在两种情况下退回 [CoverStore.readPictures]：
+     * - jaudiotagger 读不了这个容器（DFF / AAC / APE 系 / TTA / MPC / OPUS），
+     *   [parsed] 为 null；
+     * - 这些容器的图片来自自研解析器分支，口径与 [picturesFromTag] 不同，
+     *   不能拿 jaudiotagger 的 tag 顶替（否则会漏图或换 mime）。
+     */
+    private fun picturesOf(
+        path: String,
+        kind: ContainerKind,
+        parsed: AudioFile?,
+    ): List<EmbeddedPicture> {
+        val selfParsed =
+            kind == ContainerKind.DFF ||
+                kind == ContainerKind.AAC ||
+                kind == ContainerKind.OPUS ||
+                kind == ContainerKind.TTA ||
+                kind == ContainerKind.MPC ||
+                kind.isApeV2
+        if (!selfParsed && parsed != null) {
+            val fromTag = runCatching { picturesFromTag(parsed.tag) }.getOrNull()
+            // null 才是「映射失败」，交给 CoverStore 兜底；空列表是真实结论（没有图片）
+            if (fromTag != null) return fromTag
+        }
+        return runCatching { CoverStore.readPictures(path) }.getOrDefault(emptyList())
+    }
+
+    /** jaudiotagger 的 artwork 列表 → [EmbeddedPicture]，与 [CoverStore] 的映射口径一致。 */
+    private fun picturesFromTag(tag: Tag?): List<EmbeddedPicture> =
+        tag?.artworkList.orEmpty().mapNotNull { art ->
+            val data = art.binaryData
+            if (data == null || data.isEmpty()) {
+                null
+            } else {
+                EmbeddedPicture(
+                    type = runCatching { art.pictureType }.getOrDefault(0),
+                    description = art.description.orEmpty(),
+                    bytes = data,
+                    // mimeType 可能为空，按字节头嗅探（PNG/WebP 不能一律当 JPEG）
+                    mime = art.mimeType ?: CoverMime.detect(data),
+                )
+            }
+        }
+
+    /** 取缩略图：命中缓存就不再解码；解码失败不写缓存（下次还能重试）。 */
+    private fun thumbnailOf(
+        path: String,
+        index: Int,
+        byteSize: Int,
+        bytes: ByteArray,
+    ): ImageBitmap? {
+        val key = "$path#$index:$byteSize"
+        synchronized(thumbCache) { thumbCache[key] }?.let { return it }
+        // 解码在锁外：这是几十毫秒级的操作，不能让并发打开信息页的线程排在缓存锁上
+        val bitmap = Host.decodeImageSampled(bytes, 160) ?: return null
+        synchronized(thumbCache) {
+            thumbCache[key] = bitmap
+            // 访问序表的第一个就是最久未用；逐出到容量以内
+            while (thumbCache.size > THUMB_CACHE_MAX) {
+                val eldest = thumbCache.keys.iterator()
+                if (!eldest.hasNext()) break
+                eldest.next()
+                eldest.remove()
+            }
+        }
+        return bitmap
     }
 
     /** 容器布局：按格式分派，详见 [ContainerLayout]。 */

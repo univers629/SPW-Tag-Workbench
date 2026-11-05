@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Rect
 import io.github.univers629.spwtagworkbench.core.Diag
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 宽视图空间里的五个页面。
@@ -174,9 +175,35 @@ object ShellState {
      * 用来区分两种失败：宿主**没有调用**替换体（次数为 0），
      * 还是调用了但组合中途抛异常（>0 而 [replaceAlive] 仍为 false）。
      * 两种情况下看门狗的处理策略不同，日志也需要能看出来。
+     *
+     * 组合线程自增、看门狗线程读取并清零，所以底层是 [AtomicInteger]：
+     * 裸 `Int` 的 `+= 1` 是「读 + 写」两步，与看门狗的 `= 0` 撞上会把刚记下的
+     * 一次组合直接抹掉，看门狗据此误判「宿主没调用替换体」，白等一整轮观察窗口。
      */
-    @Volatile
-    var replaceInvocations: Int = 0
+    private val replaceInvocationCount = AtomicInteger(0)
+
+    /**
+     * 组合次数的兼容读写视图。
+     *
+     * 保留 `Int` 形状是因为界面层（`ui/Shell.kt`）还有 `+= 1` / `== 0` 两处用法；
+     * 读写本身是原子的，但 `+= 1` 仍是「读 + 写」两步。自增请改用
+     * [markReplaceInvocation]，清零请改用 [resetReplaceInvocations]。
+     */
+    var replaceInvocations: Int
+        get() = replaceInvocationCount.get()
+        set(value) {
+            replaceInvocationCount.set(value)
+        }
+
+    /** 记一次「替换体进入组合」（组合线程调用，原子自增）。 */
+    fun markReplaceInvocation() {
+        replaceInvocationCount.incrementAndGet()
+    }
+
+    /** 清零组合计数（看门狗每轮重装前调用）。 */
+    fun resetReplaceInvocations() {
+        replaceInvocationCount.set(0)
+    }
 
     /** 替换体组合时捕获到的第一个异常，供看门狗写进日志。 */
     @Volatile

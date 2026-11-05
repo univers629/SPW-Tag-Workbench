@@ -74,11 +74,13 @@ class NeteaseSource : MusicSource {
                 // 艺术家图**不在搜索响应里**：新版 cloudsearch 的 ar[] 只有
                 // name / tns / alias / id / alia 五个键，没有任何图片字段。
                 // 只保留 artistId，等真正要下载时再打艺术家详情端点（见 artistCover）。
+                // 注意别省 `?.`：`Long?.toString()` 在 null 时得到字符串 "null"，
+                // isBlank() 挡不住，会去请求 /api/artist/null 并写进缓存。
                 val artistId = singerObj
                     ?.num("id")
                     ?.toLong()
                     ?.toLong()
-                    .toString()
+                    ?.toString()
                     .orEmpty()
                 SourceCandidate(
                     sourceId = this.id,
@@ -181,11 +183,13 @@ class NeteaseSource : MusicSource {
                             timeoutMs = 9000,
                         )
                     }.getOrNull()
+                // coverUrl() 不返回 null，原来的 `?:` 是死分支：img1v1Url 取不到时
+                // 得到的是空串，这里要按「空则回退」判，不是按 null 判。
                 val url =
                     response
                         ?.takeIf { it.ok }
                         ?.let { Json.parse(it.body)?.obj("artist") }
-                        ?.let { coverUrl(it.str("img1v1Url")) ?: coverUrl(it.str("picUrl")) }
+                        ?.let { coverUrl(it.str("img1v1Url")).ifBlank { coverUrl(it.str("picUrl")) } }
                         .orEmpty()
 
                 putArtistImage(artistId, url)

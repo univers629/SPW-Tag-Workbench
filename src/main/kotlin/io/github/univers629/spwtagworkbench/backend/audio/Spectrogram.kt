@@ -560,11 +560,20 @@ object Spectrogram {
         @JvmField
         var origres: Int = 0
 
+        /**
+         * `HPLUGIN`：**指针，不是 DWORD**。
+         *
+         * Win64 的 C 结构是 `5×DWORD(20) + 4 字节对齐填充 + HPLUGIN(8) + HSAMPLE(8) +
+         * char*(8) = 48` 字节。声明成 `Int` 时 JNA 只算出 40 字节，`filename` 的偏移
+         * 前移 8 字节，而 `BASS_ChannelGetInfo` 仍按 48 字节写满 —— 于是每次调用都把
+         * 堆块尾部多写 8 字节（越界写）。
+         */
         @JvmField
-        var plugin: Int = 0
+        var plugin: com.sun.jna.Pointer? = null
 
+        /** `HSAMPLE`：同上，8 字节指针。 */
         @JvmField
-        var sample: Int = 0
+        var sample: com.sun.jna.Pointer? = null
 
         @JvmField
         var filename: com.sun.jna.Pointer? = null

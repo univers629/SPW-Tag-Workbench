@@ -76,29 +76,51 @@ object Tags {
         return CoverStore.loadFromFile(path, path)
     }
 
-    /** 文件探针结果：只回答「有没有」，不搬字节。 */
+    /**
+     * 文件探针结果：只回答「有没有」，不搬字节。
+     *
+     * @param known 这次探测是否**真的读到了标签**。`false` 表示文件存在但标签解析失败
+     *   （或读取被中断），此时 [hasLyrics] / [hasCover] 只是保守占位值：
+     *   调用方**不得**据此跳过整首、也不得据此跳过补取，应按「未知」处理。
+     */
     data class Probe(
         val hasLyrics: Boolean,
         val hasCover: Boolean,
+        val known: Boolean = true,
     )
 
     /**
      * 轻量探测：文件里是否已有歌词与封面。
      *
-     * 批量匹配的「跳过完整标签」判定只需要这两个布尔量，不该为此把
-     * 封面字节和整段歌词读进内存——几百首下来就是几十 MB。
+     * 批量匹配的「跳过完整标签」判定只需要这两个布尔量。旧实现分别调
+     * [TrackReader.readLyrics]（把**整段歌词**读进内存）和 [CoverStore.loadFromFile]
+     * （读完整个文件、拷出**整张封面字节**再塞进封面缓存），于是**一次探测**
+     * 就是两遍完整标签解析 + 一份封面字节的常驻缓存；批量几百首下来是几十 MB。
+     *
+     * 现在只走 [TrackReader.readFile]（`withCover = false`），一次解析拿到两个答案：
+     * - `hasCover` 来自标签里的图片列表，**不取字节**（`withCover = false` 时
+     *   `binaryData` 不会被调用）；
+     * - 歌词字段是否非空（文本本身只能整体读出来，但不再有第二遍解析，
+     *   也不再把封面字节留在内存里）。
+     *
+     * 读不出标签时**不猜「有」也不猜「没有」**：
+     * - 文件不存在 / 不可读 → 两样都没有（与旧行为一致）；
+     * - 文件在但标签解析失败 → 保守返回「两样都有」并把 [Probe.known] 置 false，
+     *   由调用方决定退回「未知」（详见 [Probe.known]）。
+     *
+     * 为什么不读文件头自己解析：容器（ID3v2 / APEv2 / OggTags / DffTags）与
+     * 标签体系的分派已经在 [TrackReader] 里，重复实现一份只会与写盘路径分叉。
      */
     fun probe(path: String): Probe {
         if (path.isBlank()) return Probe(false, false)
-        val lyrics = runCatching { TrackReader.readLyrics(path) }.getOrNull()
-        val cover =
-            runCatching {
-                // 只查是否存在，不保留字节
-                CoverStore.loadFromFile(path, path)
-            }.getOrNull()
+        val file = File(path)
+        if (!file.isFile || !file.canRead()) return Probe(false, false)
+        val track =
+            runCatching { TrackReader.readFile(path, withCover = false) }.getOrNull()
+                ?: return Probe(hasLyrics = true, hasCover = true, known = false)
         return Probe(
-            hasLyrics = !lyrics.isNullOrBlank(),
-            hasCover = cover != null && cover.isNotEmpty(),
+            hasLyrics = track.lyrics.isNotBlank(),
+            hasCover = track.hasCover,
         )
     }
 

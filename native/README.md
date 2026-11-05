@@ -25,6 +25,15 @@
 
 ## 编译
 
+**前提**：
+
+| 依赖 | 要求 |
+| --- | --- |
+| C 编译器 | `x86_64-w64-mingw32` 的 gcc，或目标架构为 x86_64 的 clang；PATH 里能直接调用 |
+| 32 位工具链 | **不行**：脚本用 `gcc -dumpmachine` 断言输出含 `x86_64`，否则直接报错退出（避免 32 位 DLL 混进 `win-x64/`） |
+| `strip` | 可选（MinGW binutils）；缺失时跳过 |
+| `dumpbin` / `objdump` | 可选，用于校验导出符号；两者都缺失时只告警，仍可离线构建 |
+
 产物路径是固定的：`src/main/resources/native/win-x64/ebur128.dll`。
 放在这个位置是为了让 Gradle 的 `processResources` 自动把它收进 `.spmod` 的 `classes/` 里
 （`.spmod` 的 `lib/` 只接受 `.jar`，裸 DLL 会被打包插件过滤掉）。
@@ -33,15 +42,24 @@
 .\native\build-native.ps1
 ```
 
-脚本做的事等价于：
+脚本做的事等价于（其中 `.def` 是每次运行重新生成的临时文件，退出即删）：
 
 ```powershell
 gcc -O2 -shared -msse2 -mfpmath=sse `
+    -static -static-libgcc `
     -I native -I native/queue `
     -o src/main/resources/native/win-x64/ebur128.dll `
-    native/ebur128.c
+    native/ebur128.c $env:TEMP\spw-ebur128-xxxxxxxx.def
 strip src/main/resources/native/win-x64/ebur128.dll
 ```
+
+脚本额外做的三件事：
+
+| 环节 | 行为 |
+| --- | --- |
+| 架构断言 | `gcc -dumpmachine` 必须含 `x86_64`，否则报错并以退出码 1 结束 |
+| 显式导出 | 生成临时 `.def`（`LIBRARY ebur128` + `EXPORTS`）列出 6 个符号，不依赖 MinGW ld 的自动导出兜底 |
+| 产物校验 | 有 `dumpbin` 用 `dumpbin /exports`、否则用 `objdump -p`，确认 6 个符号都在；查不到就失败，工具缺失只告警 |
 
 ### 为什么带 `-msse2 -mfpmath=sse`
 
@@ -71,6 +89,10 @@ ebur128_init              ebur128_add_frames_float
 ebur128_loudness_global   ebur128_sample_peak
 ebur128_true_peak         ebur128_destroy
 ```
+
+这 6 个同时就是 `build-native.ps1` 里 `$exported` 的完整清单（`.def` 只导出它们）。
+改 JNA 绑定（`backend/audio/Ebur128.kt` 的 `Ebur128Lib`）时必须同步改脚本的 `$exported`，
+否则编译后的导出符号校验会失败 —— 这正是它存在的意义。
 
 ## 许可
 

@@ -110,22 +110,20 @@ object LyricsFormat {
     private val WORD_LINE_STAMP = Regex("""^\[(\d+),(\d+)]""")
 
     /**
-     * YRC 词级标记：`(绝对起始ms,时长ms,0)字`，**文本在括号之后**。
+     * 单行词级判定的长度上限。
      *
-     * 用 lookahead 而不是 `[^()]*`：文本本身可能含括号（注解、表情），
-     * 否定字符类会提前截断。写法与 SPW-Lyrics 的 `YrcCodec` 一致。
+     * 词级标记（`字(起始,时长)` / `(起始,时长,0)字`）只在正常歌词行上出现，
+     * 一行超过这个长度要么是坏数据、要么是被拼成单行的整首歌词。后者交给
+     * 标记扫描仍能工作，但 [detect] 只需要判断「有没有词级标记」，
+     * 在超长行上继续逐标记试探纯属浪费，直接按「无词级标记」处理。
      */
-    private val YRC_WORD = Regex("""\((\d+),(\d+),\d+\)(.*?)(?=\(\d+,\d+,\d+\)|$)""")
+    private const val MAX_WORD_SCAN_LINE = 4096
 
-    /**
-     * KRC 词级标记：`<行内偏移ms,时长ms,0>字`，**文本在括号之后**。
-     *
-     * 偏移是相对行起始的，解析时要加上行起始时间。
-     */
-    private val KRC_WORD = Regex("""<(\d+),(\d+),\d+>(.*?)(?=<\d+,\d+,\d+>|$)""")
+    /** SRT 的块分隔：空行（允许行尾多余空白 / 多个空行）。 */
+    private val SRT_BLOCK = Regex("""\R\s*\R""")
 
-    /** QRC 词级标记：`字(绝对起始ms,时长ms)`，**文本在括号之前**。 */
-    private val QRC_WORD = Regex("""(.*?)\((\d+),(\d+)\)""")
+    /** ASS 行内样式覆盖标记 `{...}`，导出正文前要剥掉。 */
+    private val ASS_OVERLAY = Regex("""\{[^}]*}""")
 
     /**
      * 源站歌词的文本头标签：`[id:…]`、`[ti:…]`、`[al:…]`、`[language:…]` 这类。
@@ -172,12 +170,15 @@ object LyricsFormat {
         // 逐字三兄弟：行首 `[数字,数字]`。靠词级标记的括号形式区分。
         for (line in text.lineSequence()) {
             if (line.isBlank()) continue
+            // 超长行按「无词级标记」处理：这里只需要判断有没有标记，
+            // 在几万字符的行上逐标记试探没有任何收益。
+            if (line.length > MAX_WORD_SCAN_LINE) continue
             val m = WORD_LINE_STAMP.find(line.trimStart()) ?: continue
             val body = line.trimStart().substring(m.range.last + 1)
             return when {
-                KRC_WORD.containsMatchIn(body) -> Format.KRC
-                YRC_WORD.containsMatchIn(body) -> Format.YRC
-                QRC_WORD.containsMatchIn(body) -> Format.QRC
+                hasWordMarker(body, WordMarker.KRC) -> Format.KRC
+                hasWordMarker(body, WordMarker.YRC) -> Format.YRC
+                hasWordMarker(body, WordMarker.QRC) -> Format.QRC
                 // 只有行时间没有词级标记：当逐行处理
                 else -> Format.LRC
             }
@@ -187,6 +188,8 @@ object LyricsFormat {
         for (line in text.lineSequence()) {
             if (line.isBlank()) continue
             if (LRC_LINE.containsMatchIn(line) || line.trimStart().startsWith("[")) hasLineStamp = true
+            // 逐字标记的探测同样有长度上限（见 MAX_WORD_SCAN_LINE）
+            if (line.length > MAX_WORD_SCAN_LINE) continue
             if (hasInlineBracketMarker(line)) return Format.SPL
             // 行首时间戳之后还有 <...> 标记 → ESLyric 逐字
             if (hasInlineAngleMarker(line)) hasWordStamp = true
@@ -240,9 +243,9 @@ object LyricsFormat {
             Format.TTML -> parseTtml(text)
             Format.SPL -> parseSpl(text)
             Format.ESLYRIC -> parseEsLyric(text)
-            Format.YRC -> parseWordSynced(text, YRC_WORD, format = Format.YRC)
-            Format.KRC -> parseWordSynced(text, KRC_WORD, format = Format.KRC)
-            Format.QRC -> parseWordSynced(text, QRC_WORD, format = Format.QRC)
+            Format.YRC -> parseWordSynced(text, format = Format.YRC)
+            Format.KRC -> parseWordSynced(text, format = Format.KRC)
+            Format.QRC -> parseWordSynced(text, format = Format.QRC)
             Format.SRT -> parseSrt(text)
             Format.ASS -> parseAss(text)
             Format.LRC -> parseLrc(text)
@@ -261,16 +264,15 @@ object LyricsFormat {
      * - **文本位置**：YRC / KRC 在标记**之后**，QRC 在标记**之前**
      * - **时间基准**：KRC 是相对行起始的偏移，YRC / QRC 是绝对毫秒
      *
-     * @param wordRegex 词级标记正则
-     * @param format 用来决定分组含义与时间基准
+     * 词级标记用**手写扫描**而不是正则（见 [scanWordCells]）：
+     * 旧实现的 `(.*?)(?=标记|$)` 惰性 + lookahead 在长行上会反复回溯，
+     * 一行几千个字的逐字歌词能退化成 O(n²)，而语法本身只是「括号 + 2~3 段数字」。
      */
     private fun parseWordSynced(
         text: String,
-        wordRegex: Regex,
         format: Format,
     ): List<LyricLine> {
         val out = mutableListOf<LyricLine>()
-        val qrc = format == Format.QRC
         for (raw in text.lineSequence()) {
             val line = raw.trim()
             if (line.isEmpty()) continue
@@ -278,22 +280,7 @@ object LyricsFormat {
             val lineStart = m.groupValues[1].toLongOrNull() ?: 0L
             val lineDuration = m.groupValues[2].toLongOrNull() ?: 0L
             val body = line.substring(m.range.last + 1)
-            val cells = mutableListOf<LyricCell>()
-            for (w in wordRegex.findAll(body)) {
-                val g = w.groupValues
-                // QRC：组1=文本 组2=起始 组3=时长
-                // YRC/KRC：组1=起始 组2=时长 组3=文本
-                val wordText = if (qrc) g[1] else g[3]
-                val rawStart = (if (qrc) g[2] else g[1]).toLongOrNull() ?: 0L
-                val dur = (if (qrc) g[3] else g[2]).toLongOrNull() ?: 0L
-                val startMs = if (format == Format.KRC) lineStart + rawStart else rawStart
-                cells +=
-                    LyricCell(
-                        text = wordText,
-                        startMs = startMs,
-                        endMs = if (dur > 0) startMs + dur else -1L,
-                    )
-            }
+            val cells = scanWordCells(body, format, lineStart)
             if (cells.isEmpty()) continue
             out +=
                 LyricLine(
@@ -304,6 +291,164 @@ object LyricsFormat {
                 )
         }
         return finish(out)
+    }
+
+    /** 词级标记的语法种类：括号形式 + 数字段数。 */
+    private enum class WordMarker(
+        val opening: Char,
+        val closing: Char,
+        val groups: Int,
+    ) {
+        /** `字(绝对起始,时长)` —— 文本在标记之前。 */
+        QRC('(', ')', 2),
+
+        /** `(绝对起始,时长,0)字` —— 文本在标记之后。 */
+        YRC('(', ')', 3),
+
+        /** `<行内偏移,时长,0>字` —— 文本在标记之后，时间是相对行起始的偏移。 */
+        KRC('<', '>', 3),
+    }
+
+    /** 一个解析出来的词级标记。 */
+    private class WordMark(
+        val start: Int,
+        /** 标记结束后的下标（开区间）。 */
+        val end: Int,
+        val offsetMs: Long,
+        val durationMs: Long,
+    )
+
+    /**
+     * 手写词级扫描：**一次线性遍历**找出全部标记并切出文本。
+     *
+     * 语义与旧正则逐字对齐（QRC 文本在前、YRC/KRC 文本在后；行首到第一个标记
+     * 之间的文本只有 QRC 计入第一个字单元），但不再每找一个标记都从行首回溯。
+     */
+    private fun scanWordCells(
+        body: String,
+        format: Format,
+        lineStart: Long,
+    ): List<LyricCell> {
+        val marker =
+            when (format) {
+                Format.QRC -> WordMarker.QRC
+                Format.YRC -> WordMarker.YRC
+                else -> WordMarker.KRC
+            }
+        val textBefore = format == Format.QRC
+        val cells = mutableListOf<LyricCell>()
+        var cursor = 0
+        // YRC / KRC：文本属于**前一个**标记，等找到下一个标记（或行尾）才能切出来
+        var pending: WordMark? = null
+
+        fun emit(
+            mark: WordMark,
+            text: String,
+        ) {
+            val startMs = if (format == Format.KRC) lineStart + mark.offsetMs else mark.offsetMs
+            cells +=
+                LyricCell(
+                    text = text,
+                    startMs = startMs,
+                    endMs = if (mark.durationMs > 0) startMs + mark.durationMs else -1L,
+                )
+        }
+
+        while (true) {
+            val mark = nextWordMarker(body, cursor, marker)
+            if (mark == null) {
+                // 行尾：文本属于最后一个标记
+                val prev = pending
+                if (prev == null) break
+                emit(prev, body.substring(cursor))
+                break
+            }
+            if (textBefore) {
+                emit(mark, body.substring(cursor, mark.start))
+            } else {
+                pending?.let { emit(it, body.substring(cursor, mark.start)) }
+                pending = mark
+            }
+            cursor = mark.end
+        }
+        return cells
+    }
+
+    /** body 里是否含该种词级标记（[detect] 用；找到第一个就能停）。 */
+    private fun hasWordMarker(
+        body: String,
+        marker: WordMarker,
+    ): Boolean = nextWordMarker(body, 0, marker) != null
+
+    /** 从 [from] 起找下一个合法的词级标记；找不到返回 null。 */
+    private fun nextWordMarker(
+        body: String,
+        from: Int,
+        marker: WordMarker,
+    ): WordMark? {
+        var i = from
+        while (i < body.length) {
+            if (body[i] == marker.opening) {
+                parseWordMarker(body, i, marker)?.let { return it }
+            }
+            i++
+        }
+        return null
+    }
+
+    /**
+     * 从 [at] 处的开括号解析一个标记；不合法返回 null。
+     *
+     * 只接受「恰好 [WordMarker.groups] 段纯数字 + 对应的闭括号」：
+     * 歌词正文里的普通括号（注解、表情）在数字段数上就会失败，自然被跳过。
+     */
+    private fun parseWordMarker(
+        body: String,
+        at: Int,
+        marker: WordMarker,
+    ): WordMark? {
+        var i = at + 1
+        var value = 0L
+        var digits = 0
+        var group = 0
+        val numbers = LongArray(marker.groups)
+        while (i < body.length) {
+            val ch = body[i]
+            when {
+                ch in '0'..'9' -> {
+                    // 单段最多 12 位：再长只能是坏数据，直接放弃这个候选标记（防溢出）
+                    if (++digits > 12) return null
+                    value = value * 10 + (ch - '0')
+                    i++
+                }
+
+                ch == ',' -> {
+                    // 空数字段（`,,` / 前导逗号）不是合法标记
+                    if (digits == 0) return null
+                    if (group >= marker.groups - 1) return null
+                    numbers[group] = value
+                    group++
+                    value = 0L
+                    digits = 0
+                    i++
+                }
+
+                ch == marker.closing -> {
+                    if (digits == 0) return null
+                    if (group != marker.groups - 1) return null
+                    numbers[group] = value
+                    return WordMark(
+                        start = at,
+                        end = i + 1,
+                        offsetMs = numbers[0],
+                        durationMs = numbers[1],
+                    )
+                }
+
+                else -> return null
+            }
+        }
+        return null
     }
 
     /**
@@ -338,7 +483,7 @@ object LyricsFormat {
     /** 解析 SRT：序号行忽略，` --> ` 两侧是起止时间，正文可能多行。 */
     private fun parseSrt(text: String): List<LyricLine> {
         val lines = mutableListOf<LyricLine>()
-        val blocks = text.split(Regex("""\R\s*\R"""))
+        val blocks = text.split(SRT_BLOCK)
         for (block in blocks) {
             val rows = block.trim().lines()
             if (rows.isEmpty()) continue
@@ -387,7 +532,7 @@ object LyricsFormat {
                     // ASS 里 \N 是换行、\n 也当换行；花括号是样式覆盖标记
                     .replace("\\N", "\n")
                     .replace("\\n", "\n")
-                    .replace(Regex("""\{[^}]*}"""), "")
+                    .replace(ASS_OVERLAY, "")
                     .trim()
             if (body.isEmpty()) continue
             lines += LyricLine(startMs = startMs, text = body, endMs = endMs)
@@ -1037,7 +1182,7 @@ object LyricsFormat {
         // QRC 原文可能带 `QRC` / `hex=` 前缀（不同接口版本），先剥掉再判别
         val text = raw.trim()
         if (!text.lineSequence().any { WORD_LINE_STAMP.containsMatchIn(it.trimStart()) }) return ""
-        val lines = parseWordSynced(text, QRC_WORD, format = Format.QRC)
+        val lines = parseWordSynced(text, format = Format.QRC)
         if (lines.isEmpty()) return ""
         return toSpl(lines)
     }
@@ -1074,7 +1219,7 @@ object LyricsFormat {
         if (raw.isBlank()) return ""
         val body = stripHeaderTags(raw)
         if (!body.lineSequence().any { WORD_LINE_STAMP.containsMatchIn(it.trimStart()) }) return ""
-        val lines = parseWordSynced(body, KRC_WORD, format = Format.KRC)
+        val lines = parseWordSynced(body, format = Format.KRC)
         if (lines.isEmpty()) return ""
         val tracks = krcLanguageTracks(raw)
         val sb = StringBuilder()
@@ -1166,7 +1311,7 @@ object LyricsFormat {
         romanization: String? = null,
     ): String {
         if (raw.isBlank()) return ""
-        val lines = parseWordSynced(stripHeaderTags(raw), YRC_WORD, format = Format.YRC)
+        val lines = parseWordSynced(stripHeaderTags(raw), format = Format.YRC)
         if (lines.isEmpty()) return ""
         val trans = trackIndex(translation)
         val roma = trackIndex(romanization)

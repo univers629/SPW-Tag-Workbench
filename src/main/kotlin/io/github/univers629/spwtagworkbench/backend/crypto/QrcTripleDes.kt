@@ -685,9 +685,20 @@ object QrcTripleDes {
         return data
     }
 
+    /**
+     * DES 轮函数：把状态 [state] 与 6 字节轮密钥 [key] 混合。
+     *
+     * [lrg] 是调用方复用的 6 元素字节缓冲：这里每轮都要把 t1/t2 拆成 6 个字节再与
+     * 密钥异或。逐轮 `longArrayOf(6)` 会在整段解密里产生「16 轮 × 每 8 字节一块」
+     * 次小数组分配，纯属垃圾。缓冲由 [decrypt] 每次调用分配一份、循环内反复使用。
+     *
+     * **不放 object 级共享缓冲**：本对象声明为无状态、可安全并发调用（见文件头），
+     * 共享的可变缓冲会让并发的两次解密互相踩数据。
+     */
     private fun f(
         state: Long,
         key: IntArray,
+        lrg: LongArray,
     ): Long {
         val t1 = (
             bitnumIntl(state, 31, 0) or ((state and 0xf0000000L) ushr 1) or
@@ -706,15 +717,14 @@ object QrcTripleDes {
                 ((state and 0x0000000fL) shl 9) or bitnumIntl(state, 0, 23)
         ) and 0xFFFFFFFFL
 
-        val lrg =
-            longArrayOf(
-                (t1 shr 24) and 0xff,
-                (t1 shr 16) and 0xff,
-                (t1 shr 8) and 0xff,
-                (t2 shr 24) and 0xff,
-                (t2 shr 16) and 0xff,
-                (t2 shr 8) and 0xff,
-            )
+        // 6 个字节逐个写进复用缓冲：语义与原来的 longArrayOf(...) 完全一致，
+        // 只是不再每轮新建数组
+        lrg[0] = (t1 shr 24) and 0xff
+        lrg[1] = (t1 shr 16) and 0xff
+        lrg[2] = (t1 shr 8) and 0xff
+        lrg[3] = (t2 shr 24) and 0xff
+        lrg[4] = (t2 shr 16) and 0xff
+        lrg[5] = (t2 shr 8) and 0xff
         for (i in 0 until 6) lrg[i] = lrg[i] xor key[i].toLong()
 
         val r =
@@ -745,6 +755,7 @@ object QrcTripleDes {
     private fun crypt(
         input: ByteArray,
         key: Array<IntArray>,
+        lrg: LongArray,
     ): ByteArray {
         val ip = initialPermutation(input)
         // **必须 and 0xFFFFFFFFL**：Int 的 toLong() 会做符号扩展，
@@ -754,10 +765,10 @@ object QrcTripleDes {
         var s1 = ip[1].toLong() and 0xFFFFFFFFL
         for (idx in 0 until 15) {
             val prev = s1
-            s1 = f(s1, key[idx]) xor s0
+            s1 = f(s1, key[idx], lrg) xor s0
             s0 = prev
         }
-        s0 = f(s1, key[15]) xor s0
+        s0 = f(s1, key[15], lrg) xor s0
         return inversePermutation(s0 and 0xFFFFFFFFL, s1 and 0xFFFFFFFFL)
     }
 
@@ -941,13 +952,20 @@ object QrcTripleDes {
         // 3DES = 三层 DES 依次作用：EDE 形式在 keySetup 里已按 DECRYPT 模式排好序
         val schedule = keySetup(key.copyOfRange(0, 24), DECRYPT)
         val out = ByteArray(data.size)
+        // 两块工作缓冲各分配一次、整段复用：
+        // 原来每个 8 字节块一次 `copyOfRange`（新建 8 字节数组）、每轮一次
+        // `longArrayOf(6)`，一段几十 KB 的歌词载荷会因此产生上万次小数组分配。
+        // 块缓冲用 System.arraycopy 逐块写入，轮缓冲由 [crypt] → [f] 反复使用。
+        val block = ByteArray(8)
+        val lrg = LongArray(6)
         var offset = 0
         while (offset + 8 <= data.size) {
-            var block = data.copyOfRange(offset, offset + 8)
+            System.arraycopy(data, offset, block, 0, 8)
+            var current = block
             for (layer in 0 until 3) {
-                block = crypt(block, schedule[layer])
+                current = crypt(current, schedule[layer], lrg)
             }
-            System.arraycopy(block, 0, out, offset, 8)
+            System.arraycopy(current, 0, out, offset, 8)
             offset += 8
         }
         return out

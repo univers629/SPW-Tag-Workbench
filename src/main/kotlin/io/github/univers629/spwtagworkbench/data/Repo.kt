@@ -114,14 +114,51 @@ object Repo {
      *
      * 旧值 3 太保守：MusicTag 的 `WebSearchItemsLimit` 默认 100，
      * 实际每源能拿到 6~20 张候选。候选越少，用户越觉得「没搜到」。
-     * 取 10 是吞吐与内存的折中——单张约 200KB，10 张约 2MB，且只是候选区的临时数据。
+     * 取 7 是吞吐与内存的折中：4~6 个源合计 28~42 张候选，
+     * 再往上加只是让网格更长、下载与解码更慢（每源前 5 条就已经覆盖绝大多数需求）。
      */
-    private const val PER_SOURCE_PICKS = 10
+    private const val PER_SOURCE_PICKS = 7
+
+    /**
+     * 封面原图下载的**全局**并发上限。
+     *
+     * 旧实现是「每源 `PER_SOURCE_PICKS` 张全部并行」：4~6 个源同时开工就是
+     * 30~40 个阻塞在 `HttpURLConnection` 上的线程，而 [NetGate] 只有 12 个许可，
+     * 多出来的线程全在等许可 —— 既占满 Dispatchers.IO，又拖慢同一进程里的
+     * 歌词/频谱等其它 IO。
+     *
+     * 这里收成一个**跨源共享**的信号量（比「每源 4 个」更严格）：任何时刻只有
+     * 4 张原图在下载，源之间自然排队，IO 池不再被打满。
+     */
+    private const val COVER_DOWNLOAD_CONCURRENCY = 4
+
+    /** 跨源共享的封面下载闸门（见 [COVER_DOWNLOAD_CONCURRENCY]）。 */
+    private val coverDownloadGate = Semaphore(COVER_DOWNLOAD_CONCURRENCY)
+
+    /**
+     * 候选原图字节的有界缓存（LRU，最多 [RETAINED_COVER_BYTES] 张）。
+     *
+     * 候选网格一次驻留 20~40 张，原图单张 200~600KB；全部挂在
+     * [CoverCandidate.bytes] 上就是十几 MB 的长期驻留，而且每次重新检索再涨一份。
+     * 写进候选列表后只保留最近用过的几张，其余释放 —— 缩略图（`image`）与宽高仍在，
+     * 网格照常显示；真要写标签/导出时再从缓存或源站按需取回（[coverRefs]）。
+     */
+    private const val RETAINED_COVER_BYTES = 8
 
     /** 上一次发起封面检索的曲目 key，用于防重复加载。 */
     private var lastCoverKey: String = ""
 
-    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /**
+     * 后台任务作用域。
+     *
+     * **必须是可替换的 var**：宿主用 PF4J 的 `DefaultPluginManager`，
+     * 停用后再启用**很可能是同一个实例再调一次 `start()`**（PF4J 不保证重建实例）。
+     * 而 [shutdown] 里已经 `scope.cancel()` 过，Cancelled 的作用域上 `launch`
+     * 不抛异常、只是永不执行 —— 若这里还是不可替换的 `val`，重新启用后所有异步
+     * 任务都会静默失效（界面不再刷新，匹配与取歌词无反应）。
+     * 由 [onStart] 在作用域已取消时换一个新的。
+     */
+    private var scope: CoroutineScope = newIoScope()
 
     // ── 播放跟随 ─────────────────────────────────────────────────────────────
     var track by mutableStateOf(TrackMeta.Empty)
@@ -500,12 +537,24 @@ object Repo {
         get() = lyricFormatChoice ?: LyricsFormat.detect(lyricBase).label
 
     /**
-     * 把「基准 + 当前全部设置」渲染成应当显示的歌词文本。
+     * [renderLyrics] 的结果：显示文本 **+ 它的解析结果**。
+     *
+     * 分开返回就是为了省掉调用方的**二次解析**：之前 `renderLyrics()` 只给文本，
+     * `rerenderLyrics()` 拿到后又 `LyricsFormat.parse()` 一遍，同一份歌词在一次
+     * 设置变更里被解析两次（逐字 LRC 上一首就能解析出上万个时间戳）。
+     */
+    private data class RenderedLyrics(
+        val text: String,
+        val lines: List<LyricLine>,
+    )
+
+    /**
+     * 把「基准 + 当前全部设置」渲染成应当显示的歌词文本与解析结果。
      *
      * 纯函数：同样的基准与设置永远得到同样的结果，不做任何状态写入。
      */
-    private fun renderLyrics(): String {
-        if (lyricBase.isBlank()) return ""
+    private fun renderLyrics(): RenderedLyrics {
+        if (lyricBase.isBlank()) return RenderedLyrics("", emptyList())
         // 1. 语言轨道筛选
         var text = filterLyricTracks(lyricBase)
         // 2. 时间轴偏移
@@ -519,20 +568,20 @@ object Repo {
                 if (parsed.isNotEmpty()) text = LyricsFormat.toFormat(parsed, target)
             }
         }
-        return text
+        // 偏移 / 转换都会改行结构，解析结果必须按**最终文本**重算 —— 只算这一次
+        return RenderedLyrics(text, LyricsFormat.parse(text))
     }
 
     /** 按当前设置重算显示文本，并同步到界面与草稿。 */
     private fun rerenderLyrics(post: Boolean = false) {
-        val text = renderLyrics()
-        lyricText = text
-        val parsed = LyricsFormat.parse(text)
-        editedLines = parsed
-        lines = parsed
+        val rendered = renderLyrics()
+        lyricText = rendered.text
+        editedLines = rendered.lines
+        lines = rendered.lines
         val key = focused().key
-        if (key.isNotEmpty()) Drafts.stageLyrics(key, text)
+        if (key.isNotEmpty()) Drafts.stageLyrics(key, rendered.text)
         Diag.log(
-            "lyric-render: 基准=${lyricBase.length}字 显示=${text.length}字 " +
+            "lyric-render: 基准=${lyricBase.length}字 显示=${rendered.text.length}字 " +
                 "格式=${lyricFormatChoice ?: "原始"} 偏移=$lyricOffsetMs " +
                 "轨道=$lyricShowOriginal/$lyricShowTranslation/$lyricShowRomanization",
         )
@@ -594,6 +643,68 @@ object Repo {
     /** 本次检索得到的网络候选（不含导入的）。 */
     private var netCandidates: List<CoverCandidate> = emptyList()
 
+    /**
+     * 候选 id → 未释放的原始字节（LRU，容量 [RETAINED_COVER_BYTES]）。
+     *
+     * 只挂在这里，**不再挂在 [CoverCandidate.bytes] 上**：候选状态要长期留在
+     * Compose 里，把几十张原图一起挂上去就是十几 MB 的常驻内存。
+     * 2026-11 审计（P2「封面候选全并发 + 原始字节长期驻留」）要求释放未选中的原图。
+     */
+    private val retainedCoverBytes = LinkedHashMap<String, ByteArray>(16, 0.75f, true)
+
+    /**
+     * 候选 id → 按需重取原图所需的「源 + 源内候选」。
+     *
+     * 只存引用（几十字节），用于原图被 LRU 淘汰后重新下载；
+     * 随 [clearCandidates] / 新一轮检索一起清掉，不会跨曲目累积。
+     */
+    private val coverRefs =
+        java.util.concurrent.ConcurrentHashMap<String, Pair<MusicSource, SourceCandidate>>()
+
+    /** 记录一张候选原图的字节（超出容量时淘汰最久未用的）。 */
+    private fun retainCoverBytes(
+        id: String,
+        bytes: ByteArray?,
+    ) {
+        if (bytes == null || bytes.isEmpty()) return
+        synchronized(retainedCoverBytes) {
+            retainedCoverBytes[id] = bytes
+            while (retainedCoverBytes.size > RETAINED_COVER_BYTES) {
+                val oldest = retainedCoverBytes.keys.iterator()
+                if (!oldest.hasNext()) break
+                oldest.next()
+                oldest.remove()
+            }
+        }
+    }
+
+    /** 取一张候选的原图字节（可能已被释放，返回 null 表示需要重取）。 */
+    private fun coverBytesFor(id: String): ByteArray? = synchronized(retainedCoverBytes) { retainedCoverBytes[id] }
+
+    /** 清空封面原图缓存与重取句柄。 */
+    private fun clearCoverBytes() {
+        synchronized(retainedCoverBytes) { retainedCoverBytes.clear() }
+        coverRefs.clear()
+    }
+
+    /**
+     * 勾选后按需把原图取回来。
+     *
+     * 原图只在缓存里保留最近 8 张，被淘汰的候选点选时在后台补一张（写入草稿要用原始
+     * 字节，不能用缩略图重压缩）。失败只记日志，不打扰用户；[applyCover] 会给出提示。
+     */
+    private fun ensureCoverBytes(id: String) {
+        if (coverBytesFor(id) != null) return
+        val ref = coverRefs[id] ?: return
+        scope.launch(Dispatchers.IO) {
+            val bytes = runCatching { ref.first.cover(ref.second) }.getOrNull()
+            if (bytes != null && bytes.isNotEmpty()) {
+                retainCoverBytes(id, bytes)
+                Diag.log("covers: 按需取回原图 ${id.take(48)}（${bytes.size / 1024}KB）")
+            }
+        }
+    }
+
     /** 重建 [candidates]：导入的在前，网络候选在后。 */
     private fun rebuildCandidates() {
         candidates = importedCovers + netCandidates
@@ -605,6 +716,7 @@ object Repo {
         netCandidates = emptyList()
         candidates = emptyList()
         selectedCoverId = null
+        clearCoverBytes()
     }
 
     /**
@@ -748,10 +860,23 @@ object Repo {
 
     /** 播放回调可能在 IO 线程，状态写入统一挪到主线程。 */
     fun postOnMain(block: () -> Unit) {
-        runCatching { mainScope.launch { block() } }
+        // 作用域被 [shutdown] 取消后 launch 既不执行也不抛异常：旧实现用裸
+        // runCatching 把这种情况吞成「什么都没发生」，停用再启用后界面永久停在
+        // 旧数据上、日志里毫无线索。这里至少留下一条可查的记录。
+        if (!mainScope.isActive) {
+            Diag.log("postOnMain: mainScope 已取消，丢弃主线程回调（是否漏调 Repo.onStart？）")
+            return
+        }
+        runCatching { mainScope.launch { block() } }.onFailure {
+            Diag.log("postOnMain: 提交主线程回调失败 ${it.javaClass.simpleName}: ${it.message}")
+        }
     }
 
-    private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var mainScope: CoroutineScope = newMainScope()
+
+    private fun newIoScope(): CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private fun newMainScope(): CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     // ── 生命周期 ─────────────────────────────────────────────────────────────
 
@@ -764,7 +889,10 @@ object Repo {
      * 于是插件永远不知道在播什么，侧栏与封面也就永远不跟随。
      */
     fun startPlaybackFollow() {
-        if (poller?.isActive == true) return
+        // 同时判作用域：poller 的取消是异步生效的，只看 poller 会把「已被
+        // shutdown() 取消作用域」误判成「已经在轮询」，于是重新启用后
+        // 永远不会再拉曲目，侧栏就再也不跟随播放。
+        if (scope.isActive && poller?.isActive == true) return
         poller =
             scope.launch {
                 // isActive 双保险：作用域被 shutdown() 取消后立即退出，
@@ -795,6 +923,35 @@ object Repo {
             }
         }
         refreshLibrary()
+    }
+
+    /**
+     * 宿主**重新启用**插件时的复位入口（由 `MainPlugin` 的启动路径调用）。
+     *
+     * 与 [shutdown] 成对：那次 `cancel()` 了两个作用域、把 [stopped] 置 true，
+     * 本方法把它们恢复成可用状态。幂等：作用域还活着时什么都不重建，
+     * 因此宿主重复调用也不会多出一条轮询或一个批量写入器。
+     *
+     * **顺序**：先复位 [stopped]，否则播放扩展点仍按「已停用」丢弃回调；
+     * 再换作用域；最后换那些**持有作用域引用**的组件（轮询 Job、批量写入器），
+     * 它们捕获的是旧作用域，不换就等于继续往已取消的作用域里投任务。
+     */
+    fun onStart() {
+        stopped = false
+        var recreated = false
+        if (!scope.isActive) {
+            scope = newIoScope()
+            recreated = true
+        }
+        if (!mainScope.isActive) {
+            mainScope = newMainScope()
+            recreated = true
+        }
+        if (!recreated) return
+        poller?.cancel()
+        poller = null
+        batchWriter = BatchWriter(scope)
+        Diag.log("lifecycle: onStart 重建作用域，异步任务恢复")
     }
 
     fun shutdown() {
@@ -830,10 +987,13 @@ object Repo {
         scope.launch {
             val result =
                 runCatching {
+                    // **必须带超时**：`get()` 无超时会在协程里永久阻塞，
+                    // 而且 cancel 打不断它（CompletableFuture 的阻塞等待不响应协程取消），
+                    // 停用插件后线程会一直挂着。超时按下面的错误分支走。
                     WorkshopApi.library
                         .getAllTracks()
                         .toCompletableFuture()
-                        .get()
+                        .get(15, java.util.concurrent.TimeUnit.SECONDS)
                 }.getOrNull()
             withContext(Dispatchers.Main) {
                 libraryLoading = false
@@ -1270,12 +1430,21 @@ object Repo {
         postStatus(Status(L10n.t("status.lyricsSettingsReset"), Status.Kind.Ok))
     }
 
+    /**
+     * 歌词时间戳（行首 `[mm:ss.xx]`，以及逐字 / 双语用的 `<...>` 变体）。
+     *
+     * 提成 object 级常量：`shiftText` 在每次点「偏移 ±」时都跑一遍，
+     * 旧实现每次都 `Regex(...)` 新建 —— 编译构造 + 打热同一个大正则的开销
+     * 全落在主线程上，连续点几下就掉帧。模式是静态字符串，没有插值，可安全共享。
+     */
+    private val OFFSET_STAMP = Regex("""([\[<])(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?([\]>])""")
+
     /** 按指定毫秒平移歌词里的所有时间戳。 */
     private fun shiftText(
         source: String,
         offsetMs: Int,
     ): String {
-        val stamp = Regex("""([\[<])(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?([\]>])""")
+        val stamp = OFFSET_STAMP
         return stamp.replace(source) { m ->
             val open = m.groupValues[1]
             val close = m.groupValues[5]
@@ -1305,6 +1474,13 @@ object Repo {
     }
 
     /**
+     * 行首时间戳（`^[mm:ss.xx]`）。
+     *
+     * 同样是静态模式，没有必要在 `filterLyricTracks` 里**每行**新建一个 Regex。
+     */
+    private val LINE_STAMP = Regex("""^\[(\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?)]""")
+
+    /**
      * 按当前开关过滤语言轨道。
      *
      * 判定方式：逐行拿到行首时间戳，同一时间戳出现次数决定它是第几条轨道。
@@ -1313,7 +1489,7 @@ object Repo {
     private fun filterLyricTracks(source: String): String {
         val occurrence = HashMap<String, Int>()
         val out = StringBuilder()
-        val stamp = Regex("""^\[(\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?)]""")
+        val stamp = LINE_STAMP
         for (line in source.lines()) {
             val m = stamp.find(line)
             if (m == null) {
@@ -1466,11 +1642,7 @@ object Repo {
                     type = PictureTypeStandard.ARTIST,
                     label = L10n.t("artist.slot", index + 1),
                     description = L10n.t("status2.draft"),
-                    mime = draft
-                        ?.artistCovers
-                        ?.get(index)
-                        ?.mime
-                        .orEmpty(),
+                    mime = draft.artistCovers[index]?.mime.orEmpty(),
                     bytes = stagedBytes.size,
                     width = dim.first,
                     height = dim.second,
@@ -1506,6 +1678,9 @@ object Repo {
      */
     fun selectCover(id: String) {
         selectedCoverId = id
+        // 原图可能已被 LRU 释放（见 [RETAINED_COVER_BYTES]）：勾选时就后台补回来，
+        // 等用户点「写入草稿」时通常已经就绪。
+        ensureCoverBytes(id)
     }
     // ── 导入 / 导出 ─────────────────────────────────────────────────────────
 
@@ -1578,11 +1753,18 @@ object Repo {
         path: String,
         artistMode: Boolean,
     ): Boolean {
+        val chosen =
+            if (artistMode) {
+                artistCandidate
+            } else {
+                selectedCover
+            }
         val bytes =
             if (artistMode) {
-                artistCandidate?.bytes
+                chosen?.bytes
             } else {
-                selectedCover?.bytes
+                // 原图落在有界缓存里（候选状态只留缩略图），先查缓存再退回候选自带字节
+                chosen?.let { coverBytesFor(it.id) ?: it.bytes }
             }
         if (bytes == null) {
             postStatus(Status(L10n.t("status.noImageToExport"), Status.Kind.Warn))
@@ -1681,8 +1863,12 @@ object Repo {
                     postStatus(Status(it.message, Status.Kind.Error))
                 }
         val bytes =
-            target.bytes
+            // 候选状态里只保留缩略图与尺寸，原图在有界缓存里（见 [RETAINED_COVER_BYTES]）
+            coverBytesFor(target.id)
+                ?: target.bytes
                 ?: return Tags.Result(false, L10n.t("status2.coverNoData")).also {
+                    // 缓存里没有 = 已被 LRU 释放：后台补一份，提示用户再点一次
+                    ensureCoverBytes(target.id)
                     postStatus(Status(it.message, Status.Kind.Error))
                 }
         if (!meta.hasFile) {
@@ -1895,7 +2081,14 @@ object Repo {
     }
 
     // ── 批量写入 ─────────────────────────────────────────────────────────────
-    private val batchWriter by lazy { BatchWriter(scope) }
+
+    /**
+     * 批量写入器。
+     *
+     * 不用 `by lazy`：它捕获构造时的 [scope]，而 [onStart] 在停用再启用后会换新的
+     * 作用域 —— 抓住旧（已取消）作用域的写入器只会静默不执行。
+     */
+    private var batchWriter: BatchWriter = BatchWriter(scope)
     val batchProgress: StateFlow<BatchProgress> get() = batchWriter.progress
 
     /** 最近一次批量结果，UI 用它给出可见终态。 */
@@ -2159,13 +2352,28 @@ object Repo {
         postStatus(Status(L10n.t("status.measuring", meta.title.ifBlank { meta.path.substringAfterLast('\\') }), Status.Kind.Busy))
 
         scope.launch {
+            // 解码循环是阻塞的、没有挂起点：外层超时只能取消协程，
+            // 真正让 BASS 停下的是 isActive（取消点由 Scanner 每块检查一次）。
             val scan =
-                ReplayGainScanner.scan(path, truePeak = false) { progress ->
-                    postOnMain { if (focused().key == key) replayGainState = GainState.Measuring(progress) }
-                }
+                withTimeoutOrNull(REPLAY_GAIN_TIMEOUT_MS) {
+                    ReplayGainScanner.scan(
+                        path = path,
+                        truePeak = false,
+                        isActive = { isActive },
+                        onProgress = { progress ->
+                            postOnMain { if (focused().key == key) replayGainState = GainState.Measuring(progress) }
+                        },
+                    )
+                } ?: ReplayGainScanner.TrackScan.cancelled(path)
             postOnMain {
                 // 测完时用户可能已经切歌，结果不该落到别的曲目上
                 if (focused().key != key) return@postOnMain
+                if (scan.cancelled) {
+                    // 取消/超时不是测量失败：状态回到「未测量」，不要停在「测量中」
+                    Diag.log("replaygain: 测量取消或超时，状态复位为未测量")
+                    replayGainState = GainState.Idle
+                    return@postOnMain
+                }
                 if (scan.ok) {
                     replayGainMeasured = scan
                     replayGainState = GainState.Measured(scan)
@@ -2637,37 +2845,64 @@ object Repo {
         postStatus(Status(L10n.t("status.candidateApplied", ranked.candidate.display), Status.Kind.Busy))
     }
 
-    /**     * 取候选的在线歌词。     *     * 回退链是显式的：     * 1. 候选自身的源（同源优先，避免拿 A 源候选去 B 源要歌词）     * 2. 其余有歌词能力的源，按权重从高到低     * 3. 都没有 → 明确提示"无歌词"，不静默     */
+    /** 整条歌词回退链的总预算：超时一律按「无歌词」处理。 */
+    private const val LYRICS_CHAIN_TIMEOUT_MS = 12_000L
+
+    /** 单个源取歌词的上限（与批量路径 `fetchLyricsFor` 的 9s 同档）。 */
+    private const val LYRICS_SOURCE_TIMEOUT_MS = 8_000L
+
+    /** 单曲 ReplayGain 测量的总预算：DSD/长音频也要能在两分钟内收口。 */
+    private const val REPLAY_GAIN_TIMEOUT_MS = 120_000L
+
+    /** 允许**跨源**取歌词的源 id，理由见 [lyricFallbackSources]。 */
+    private val CROSS_SOURCE_LYRIC_SOURCES = setOf("lrclib")
+
+    /**
+     * 取候选的在线歌词。
+     *
+     * 回退链是显式的：
+     * 1. 候选**自身的源**（同源优先，绝不把 A 源候选的 id 交给 B 源）
+     * 2. 白名单里**能按标题/艺术家检索**的源，按权重从高到低
+     * 3. 都没有 → 明确提示「无歌词」，不静默
+     *
+     * 整条链有总预算 [LYRICS_CHAIN_TIMEOUT_MS]：各源的 `lyrics()` 都是阻塞调用，
+     * 只给单个请求限时不够 —— 源一多，「每个都慢慢超时」累加起来照样能把
+     * `loadOnlineLyrics` 挂成几分钟，而这期间用户已经切歌、界面毫无反馈。
+     */
     private suspend fun fetchLyrics(ranked: RankedCandidate): Pair<String?, String?> {
+        // 粒度补取已经为这条候选下过整份歌词（只用来判 isReallyWordSynced 后丢弃），
+        // 这里先查那份缓存：同一个源、同一个 id，没有理由再付一次网络往返。
+        val cached = cachedLyricsText(candidateKey(ranked.candidate.sourceId, ranked.candidate.remoteId))
+        if (cached != null) {
+            Diag.log("lyrics: 命中已取文本 ${cached.label} -> ${cached.text.length}B")
+            return cached.text to cached.label
+        }
+        val found = withTimeoutOrNull(LYRICS_CHAIN_TIMEOUT_MS) { fetchLyricsChain(ranked) }
+        if (found == null) {
+            Diag.log(
+                "lyrics: 整条回退链超时 ${LYRICS_CHAIN_TIMEOUT_MS}ms，按无歌词处理 " +
+                    "candidate=${ranked.candidate.display}",
+            )
+        }
+        return found ?: Pair(null, null)
+    }
+
+    private suspend fun fetchLyricsChain(ranked: RankedCandidate): Pair<String?, String?> {
         val own =
             sources.firstOrNull {
                 it.id == ranked.candidate.sourceId && it.supports(Capability.LYRICAL)
             }
         if (own != null) {
-            val text =
-                try {
-                    own.lyrics(ranked.candidate)
-                } catch (t: Throwable) {
-                    Diag.log("lyrics: ${own.label} 抛异常 ${t.javaClass.simpleName}")
-                    null
-                }
+            val text = requestLyrics(own, ranked.candidate)
             Diag.log("lyrics: 同源 ${own.label} -> ${if (text.isNullOrBlank()) "无" else "${text.length}B"}")
             if (!text.isNullOrBlank()) {
+                // 同源文本进缓存：再次点同一候选 / 粒度补取复核都直接复用
+                putCachedLyricsText(candidateKey(own.id, ranked.candidate.remoteId), text, own.label)
                 return text to own.label
             }
         }
-        val others =
-            sources
-                .filter { it.supports(Capability.LYRICAL) && it.id != ranked.candidate.sourceId }
-                .sortedByDescending { it.weight }
-        for (source in others) {
-            val text =
-                try {
-                    source.lyrics(ranked.candidate)
-                } catch (t: Throwable) {
-                    Diag.log("lyrics: ${source.label} 抛异常 ${t.javaClass.simpleName}")
-                    null
-                }
+        for (source in lyricFallbackSources(ranked)) {
+            val text = requestLyrics(source, ranked.candidate)
             Diag.log("lyrics: 回退 ${source.label} -> ${if (text.isNullOrBlank()) "无" else "${text.length}B"}")
             if (!text.isNullOrBlank()) {
                 return text to source.label
@@ -2676,6 +2911,50 @@ object Repo {
         return null to null
     }
 
+    /** 单个源取歌词：限时 + 隔离网络异常；取消（含超时）原样上抛。 */
+    private suspend fun requestLyrics(
+        source: MusicSource,
+        candidate: SourceCandidate,
+    ): String? =
+        withTimeoutOrNull(LYRICS_SOURCE_TIMEOUT_MS) {
+            try {
+                source.lyrics(candidate)
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                // 超时 / 上游取消不能被 `catch (t: Throwable)` 吞成「该源返回空」，
+                // 否则取消语义丢失，调用方会把它当成一次正常的无结果。
+                throw c
+            } catch (t: Throwable) {
+                Diag.log("lyrics: ${source.label} 抛异常 ${t.javaClass.simpleName}")
+                null
+            }
+        }
+
+    /**
+     * 回退链里允许跨源取歌词的源（按权重排序）。
+     *
+     * **不能简单取「其余有歌词能力的源」**：各源的 `lyrics()` 都按**自己源内**的主键
+     * 取歌词（网易云要数字 `id`、酷我要 `rid`、酷狗要 `hash`、QQ 要 `songmid` / 数字
+     * `songID`）。把 A 源候选的 remoteId 交给 B 源，不是「换源重试」，而是拿别人的
+     * 主键去查：轻则空响应白跑一轮，重则命中同名但完全不同的歌，把错歌词写进文件。
+     *
+     * 而 [MusicSource] 契约里没有「可以只按标题/艺术家检索」的能力标志
+     * （[Capability] 只区分 META / COVER / ARTIST_COVER / LYRICAL / WORD_SYNCED），
+     * 所以退一步用 id 白名单：LRCLIB 的 `lyrics()` 完全不用源内 id，只用候选自带的
+     * title / artist / album / duration 检索，是唯一能安全跨源回退的实现。
+     */
+    private fun lyricFallbackSources(ranked: RankedCandidate): List<MusicSource> =
+        sources
+            .filter {
+                it.supports(Capability.LYRICAL) &&
+                    it.id != ranked.candidate.sourceId &&
+                    it.id in CROSS_SOURCE_LYRIC_SOURCES
+            }.sortedByDescending { it.weight }
+
+    /** 本次实际会尝试的歌词源数量（同源 + 跨源白名单），用于「都没取到」的提示。 */
+    private fun lyricAttemptCount(ranked: RankedCandidate): Int =
+        (if (sources.any { it.id == ranked.candidate.sourceId && it.supports(Capability.LYRICAL) }) 1 else 0) +
+            lyricFallbackSources(ranked).size
+
     /** 取候选的在线歌词，进草稿并加载到编辑区预览。 */
     fun loadOnlineLyrics(ranked: RankedCandidate) {
         val meta = focused()
@@ -2683,19 +2962,27 @@ object Repo {
         val token = Epoch.nextOnline()
         scope.launch {
             val (text, label) = fetchLyrics(ranked)
-            withContext(Dispatchers.Main) {
-                if (!Epoch.onlineAlive(token)) return@withContext
-                if (text.isNullOrBlank()) {
+            if (text.isNullOrBlank()) {
+                withContext(Dispatchers.Main) {
+                    if (!Epoch.onlineAlive(token)) return@withContext
                     postStatus(
                         Status(
-                            L10n.t("status.candidateNoLyricsCount", sources.count { it.supports(Capability.LYRICAL) }),
+                            L10n.t("status.candidateNoLyricsCount", lyricAttemptCount(ranked)),
                             Status.Kind.Warn,
                         ),
                     )
-                    return@withContext
                 }
+                return@launch
+            }
+            // 解析与逐字判定都是**纯 CPU**：放到 Default 上算完，主线程只负责提交状态，
+            // 否则一首逐字歌词的解析会整段占住主线程（界面掉帧）。
+            val (parsed, wordSynced) =
+                withContext(Dispatchers.Default) {
+                    parseLyrics(text) to LyricsFormat.isReallyWordSynced(text)
+                }
+            withContext(Dispatchers.Main) {
+                if (!Epoch.onlineAlive(token)) return@withContext
                 Drafts.stageLyrics(meta.key, text)
-                val parsed = parseLyrics(text)
                 editedLines =
                     parsed.ifEmpty {
                         listOf(LyricLine(startMs = 0L, text = text.lineSequence().firstOrNull().orEmpty()))
@@ -2706,7 +2993,6 @@ object Repo {
                 lyricText = text
                 lyricsEpoch++
                 // 已取得歌词，粒度无需额外请求：写入来源提示，同时记录该候选
-                val wordSynced = LyricsFormat.isReallyWordSynced(text)
                 lyricSource = onlineSourceLabel(label, wordSynced)
                 recordWordSyncIfOwn(ranked.candidate, label, wordSynced)
                 postStatus(Status(L10n.t("status.onlineLyricsLoaded", label ?: L10n.t("status.unknown")), Status.Kind.Ok))
@@ -2740,6 +3026,8 @@ object Repo {
         // 而且限制了每源最多 3 张。
         networkCovers = usable.map { source -> CoverTile.Searching(source.id, source.label, 1) }
         netCandidates = emptyList()
+        // 新一轮检索：旧候选的原图缓存与重取句柄一起释放（它们只属于上一首/上一轮）
+        clearCoverBytes()
         rebuildCandidates()
         coverLoading = true
         Diag.log(
@@ -2819,7 +3107,8 @@ object Repo {
                                     if (albumTarget != null) "（专辑不匹配）" else "（标题不匹配）",
                             )
                         }
-                        // 并行下载：谁先回谁先用，并发由 NetGate 统一收口。
+                        // 并行下载：谁先回谁先用。并发由**跨源共享**的闸门收口
+                        // （[COVER_DOWNLOAD_CONCURRENCY]），不再让 4~6 个源各开 7 张。
                         val downloaded =
                             effective
                                 .take(PER_SOURCE_PICKS)
@@ -2827,7 +3116,7 @@ object Repo {
                                     async(Dispatchers.IO) {
                                         val bytes =
                                             try {
-                                                source.cover(item.candidate)
+                                                coverDownloadGate.withPermit { source.cover(item.candidate) }
                                             } catch (t: Throwable) {
                                                 // 记录失败原因：否则「该源一条都没有」无法区分
                                                 // 是接口挂了、图太大还是解码失败
@@ -2862,11 +3151,16 @@ object Repo {
                                         // **降采样解码**：候选一次驻留几十张，
                                         // 全解位图最坏 ~250MB（宿主 SoftMaxHeapSize=128M）。
                                         // 列表/预览显示不超过 320dp，512px 足够。
-                                        // 原始 bytes 原样保留，写标签不受影响。
+                                        // 原始 bytes 只作为「进候选列表前」的临时载体，
+                                        // 上屏时交给有界缓存，不常驻在候选状态里。
                                         val image =
                                             Host.decodeImageSampled(bytes) ?: return@async null
+                                        val candidateId = "net:${source.id}:${item.candidate.remoteId}"
+                                        // 只存「源 + 源内候选」的引用：原图被 LRU 释放后
+                                        // 勾选时可以按需重取（见 ensureCoverBytes）
+                                        coverRefs[candidateId] = source to item.candidate
                                         CoverCandidate(
-                                            id = "net:${source.id}:${item.candidate.remoteId}",
+                                            id = candidateId,
                                             bytes = bytes,
                                             image = image,
                                             sourceLabel = source.label,
@@ -2888,12 +3182,20 @@ object Repo {
                                     (downloaded.size - picks.size) + "/" + downloaded.size,
                             )
                         }
+                        // **原图只在写候选列表时短暂持有**：入选的原图交给有界 LRU，
+                        // 候选状态里置空 bytes，只留缩略图 / 宽高 / 重取句柄。
+                        // 未入选的（失败、重复、低清）随 downloaded 离开作用域即可回收。
+                        val shown =
+                            picks.map { candidate ->
+                                retainCoverBytes(candidate.id, candidate.bytes)
+                                candidate.copy(bytes = null)
+                            }
                         // 流式上屏：这个源一返回就立刻补进去，不等其它源。
                         // MusicTag 就是这么做的——先出的先看，首图时间取决于最快的源。
                         withContext(Dispatchers.Main) {
                             if (!Epoch.onlineAlive(token)) return@withContext
                             val slots = mutableListOf<CoverTile>()
-                            picks.forEach { slots += CoverTile.Ready(it) }
+                            shown.forEach { slots += CoverTile.Ready(it) }
                             // 该源一张都没有时占一个「无更多匹配」，让用户知道这个源查过了
                             if (slots.isEmpty()) slots += CoverTile.Empty(source.label)
                             networkCovers =
@@ -2909,7 +3211,7 @@ object Repo {
                                     .filterIsInstance<CoverTile.Ready>()
                                     .map { it.candidate }
                             rebuildCandidates()
-                            Diag.log("covers: ${source.label} 流式上屏=" + picks.size)
+                            Diag.log("covers: ${source.label} 流式上屏=" + shown.size)
                         }
                     }
                 }
@@ -3003,13 +3305,16 @@ object Repo {
             // 并发跑：受 NetGate 全局闸门（12）约束，这里再套一层以让「单首内部多源并发」有空间。
             // 单首内部最多同时打 5~6 个源，外层开 4 路就能吃满 12 个许可而不至于互相饿死。
             val gate = Semaphore(MATCH_CONCURRENCY)
+            // 曲库按 key 建一次索引：旧实现每首都在 library 里线性找一遍，
+            // 批量几百首时是 O(N²)（并且并发读同一个 Compose 状态列表）。
+            val metaByKey = library.associateBy { it.key }
             kotlinx.coroutines.coroutineScope {
                 keys.forEach { key ->
                     launch(Dispatchers.IO) {
                         gate.withPermit {
                             if (!Epoch.onlineAlive(token)) return@withPermit
                             val meta =
-                                library.firstOrNull { it.key == key }
+                                metaByKey[key]
                                     ?: selected?.takeIf { it.key == key }
                                     ?: track.takeIf { it.key == key }
                                     ?: return@withPermit
@@ -3018,9 +3323,13 @@ object Repo {
                                 failures += L10n.t("status.fileNoWritable", meta.title.ifBlank { key })
                                 return@withPermit
                             }
-                            // 已有完整标签且策略是「仅补缺失」时整首跳过，省掉搜索与下载
+                            // 已有完整标签且策略是「仅补缺失」时整首跳过，省掉搜索与下载。
+                            //
+                            // 探针文件 IO 每首只做**一次**：结果同时给「整首跳过」判定和
+                            // 后面的「歌词/封面要不要补」，不再各探一遍。
                             val probe = runCatching { Tags.probe(meta.path) }.getOrNull()
                             if (probe != null &&
+                                probe.known &&
                                 MatchRules.shouldSkipComplete(meta, probe.hasLyrics, probe.hasCover)
                             ) {
                                 skipCount.incrementAndGet()
@@ -3030,7 +3339,7 @@ object Repo {
                                 }
                                 return@withPermit
                             }
-                            val outcome = runCatching { matchAndWriteOne(meta) }.getOrNull()
+                            val outcome = runCatching { matchAndWriteOne(meta, probe) }.getOrNull()
                             doneCount.incrementAndGet()
                             withContext(Dispatchers.Main) {
                                 if (!Epoch.onlineAlive(token)) return@withContext
@@ -3106,7 +3415,9 @@ object Repo {
         scope.launch {
             val released = HostBridge.releaseAudioEngine()
             Diag.log("match-current: releaseAudioEngine=$released track=${meta.key.take(12)}")
-            val outcome = runCatching { matchAndWriteOne(meta) }.getOrNull()
+            // 探针只做一次：结果同时供「整首跳过」「要不要补歌词/封面」使用
+            val probe = runCatching { Tags.probe(meta.path) }.getOrNull()
+            val outcome = runCatching { matchAndWriteOne(meta, probe) }.getOrNull()
             if (outcome?.ok == true) {
                 HostBridge.refreshLibrary("匹配当前 ${meta.title.ifBlank { "未命名" }}")
                 // 写完后把这份曲目重新读一遍，主视图显示的就是磁盘上的真实值
@@ -3134,9 +3445,14 @@ object Repo {
      * 与参考项目的 `MatchRowProcessor.process + TagMergePolicy.merge` 对齐：
      * 只在候选通过校验时才写；写的是合并后的值（远端有值才覆盖，空值保留本地）。
      *
+     * @param probe 调用方**已经探过**的文件探针结果（见 [Tags.probe]）。传 null 时这里自己探一次；
+     *   批量/单曲两条链路都应传，避免同一首歌被反复解析标签（旧实现每首最多探三次）。
      * @return 写入结果；没有可用候选时返回失败
      */
-    private suspend fun matchAndWriteOne(meta: TrackMeta): WriteOutcome {
+    private suspend fun matchAndWriteOne(
+        meta: TrackMeta,
+        probe: Tags.Probe? = null,
+    ): WriteOutcome {
         val query = SearchQuery(meta.title, meta.artist, meta.album, meta.durationMs)
 
         // 纯音乐 / 伴奏：**零网络请求直接跳过**。
@@ -3210,8 +3526,8 @@ object Repo {
         // 错误候选白下载一遍图/词，批量几百首时代价很大。
         //
         // 而且要按策略判断「该不该补」：仅补缺失时已有歌词/封面的本不该被覆盖。
-        val needLyrics = shouldFetchLyrics(meta)
-        val needCover = shouldFetchCover(meta)
+        val needLyrics = shouldFetchLyrics(meta, probe)
+        val needCover = shouldFetchCover(meta, probe)
 
         var cover: CoverArt? = null
         if (needLyrics) {
@@ -3248,18 +3564,30 @@ object Repo {
      *
      * `REFILL_ALL` 一律重取；其余策略只在文件里还没有歌词时取——
      * 「仅补缺失」的语义就是「不缺的不动」。
+     *
+     * 探针结果是**参数传进来的**：一首歌只探一次，不再为歌词/封面各探一遍。
+     * 传 null（旧调用口径）或探测失败/[Tags.Probe.known] 为 false 时按「缺」处理，
+     * 宁可多取一次，也不要用未知结果当作「已有」而漏补。
      */
-    private fun shouldFetchLyrics(meta: TrackMeta): Boolean {
+    private fun shouldFetchLyrics(
+        meta: TrackMeta,
+        probe: Tags.Probe? = null,
+    ): Boolean {
         if (MatchRules.current == MatchingPolicy.REFILL_ALL) return true
-        val probe = runCatching { Tags.probe(meta.path) }.getOrNull() ?: return true
-        return !probe.hasLyrics
+        val p = probe ?: runCatching { Tags.probe(meta.path) }.getOrNull() ?: return true
+        if (!p.known) return true
+        return !p.hasLyrics
     }
 
     /** 同上，封面。 */
-    private fun shouldFetchCover(meta: TrackMeta): Boolean {
+    private fun shouldFetchCover(
+        meta: TrackMeta,
+        probe: Tags.Probe? = null,
+    ): Boolean {
         if (MatchRules.current == MatchingPolicy.REFILL_ALL) return true
-        val probe = runCatching { Tags.probe(meta.path) }.getOrNull() ?: return true
-        return !probe.hasCover
+        val p = probe ?: runCatching { Tags.probe(meta.path) }.getOrNull() ?: return true
+        if (!p.known) return true
+        return !p.hasCover
     }
 
     /** 按候选所属源取歌词。 */
@@ -3420,6 +3748,49 @@ object Repo {
     private val wordSyncInFlight = java.util.concurrent.ConcurrentHashMap
         .newKeySet<String>()
 
+    /** 一份已取到的歌词：文本 + 供词源标签（来源提示要显示它是谁给的）。 */
+    private class CachedLyricsText(
+        val text: String,
+        val label: String,
+    )
+
+    /** 歌词文本缓存容量：一轮歌词候选最多 ~15 条，32 条足够覆盖前后两轮。 */
+    private const val LYRIC_TEXT_CACHE_MAX = 32
+
+    /**
+     * 候选 → 已取到的歌词文本（LRU，容量 [LYRIC_TEXT_CACHE_MAX]）。
+     *
+     * 为什么需要：粒度补取（[inspectWordSyncedCandidates]）为了判断
+     * `isReallyWordSynced` 会把整份歌词下载下来，**判定完就丢掉**；用户随后点同一个
+     * 候选，`fetchLyrics` 又把同一份歌词重新下载一次 —— 同一个源、同一个 id，
+     * 纯粹重复的往返。这里按 `源id|remoteId` 存最近 32 份，两条链路共用。
+     *
+     * 只同步访问（[cachedLyricsText]/[putCachedLyricsText]）：补取在 IO 线程并发跑，
+     * 访问顺序的 LinkedHashMap 不是线程安全的。
+     */
+    private val lyricTextCache = LinkedHashMap<String, CachedLyricsText>(64, 0.75f, true)
+
+    /** 查缓存；没有返回 null。 */
+    private fun cachedLyricsText(key: String): CachedLyricsText? = synchronized(lyricTextCache) { lyricTextCache[key] }
+
+    /** 写缓存，超出容量时淘汰最久未用的。 */
+    private fun putCachedLyricsText(
+        key: String,
+        text: String,
+        label: String,
+    ) {
+        if (text.isBlank()) return
+        synchronized(lyricTextCache) {
+            lyricTextCache[key] = CachedLyricsText(text, label)
+            while (lyricTextCache.size > LYRIC_TEXT_CACHE_MAX) {
+                val oldest = lyricTextCache.keys.iterator()
+                if (!oldest.hasNext()) break
+                oldest.next()
+                oldest.remove()
+            }
+        }
+    }
+
     private fun candidateKey(
         sourceId: String,
         remoteId: String,
@@ -3501,6 +3872,9 @@ object Repo {
                                     permits.withPermit {
                                         runCatching { source.lyrics(candidate) }.getOrNull()
                                     } ?: return@async
+                                // 整份歌词只用来判粒度，判定完就丢太浪费：存进 LRU，
+                                // 用户点同一候选时 fetchLyrics 直接命中，不再重复下载。
+                                putCachedLyricsText(key, text, source.label)
                                 val wordSynced = LyricsFormat.isReallyWordSynced(text)
                                 withContext(Dispatchers.Main) {
                                     // 切歌 / 重新搜索后旧结果作废
@@ -3540,8 +3914,10 @@ object Repo {
                     val snapshot =
                         collected.toList().sortedWith(compareByDescending<SourceGroup> { it.weight })
                     lyricMatch = LyricMatch.Done(snapshot)
-                    // 列表先上屏，再补取「可能逐字」的候选粒度（后台跑，不阻塞首屏）
-                    inspectWordSyncedCandidates(snapshot, token)
+                    // 列表先上屏，再补取「可能逐字」的候选粒度（后台跑，不阻塞首屏）。
+                    // **只传刚到的这一组**：snapshot 里之前的组已经补过，
+                    // 每来一组就重扫全表既浪费又会让补取并发白涨。
+                    inspectWordSyncedCandidates(listOf(group), token)
                     val total = snapshot.sumOf { it.items.size }
                     postStatus(
                         Status(
@@ -3604,14 +3980,21 @@ object Repo {
                     idsBySource = mapOf(sourceId to candidate.remoteId),
                 )
             val (text, label) = fetchLyrics(ranked)
+            if (text.isNullOrBlank()) {
+                withContext(Dispatchers.Main) {
+                    if (!Epoch.onlineAlive(token)) return@withContext
+                    postStatus(Status(L10n.t("status.candidateNoLyrics"), Status.Kind.Warn))
+                }
+                return@launch
+            }
+            // 解析 + 逐字判定是纯 CPU，挪到 Default：主线程只提交状态
+            val (parsed, wordSynced) =
+                withContext(Dispatchers.Default) {
+                    parseLyrics(text) to LyricsFormat.isReallyWordSynced(text)
+                }
             withContext(Dispatchers.Main) {
                 if (!Epoch.onlineAlive(token)) return@withContext
-                if (text.isNullOrBlank()) {
-                    postStatus(Status(L10n.t("status.candidateNoLyrics"), Status.Kind.Warn))
-                    return@withContext
-                }
                 Drafts.stageLyrics(meta.key, text)
-                val parsed = parseLyrics(text)
                 editedLines = parsed
                 lines = parsed
                 // 在线原始 LRC 作为源文本；编辑栏默认显示它
@@ -3619,7 +4002,6 @@ object Repo {
                 lyricText = text
                 lyricsEpoch++
                 // 已取得歌词，粒度无需额外请求：写入来源提示，同时记录该候选
-                val wordSynced = LyricsFormat.isReallyWordSynced(text)
                 lyricSource = onlineSourceLabel(label, wordSynced)
                 recordWordSyncIfOwn(candidate, label, wordSynced)
                 postStatus(

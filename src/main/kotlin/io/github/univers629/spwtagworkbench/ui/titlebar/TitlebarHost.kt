@@ -6,9 +6,13 @@
 package io.github.univers629.spwtagworkbench.ui.titlebar
 
 import com.xuncorp.spw.workshop.api.WorkshopApi
+import io.github.univers629.spwtagworkbench.backend.host.HostHookPoints
+import io.github.univers629.spwtagworkbench.backend.host.HostPointResolver
 import io.github.univers629.spwtagworkbench.backend.host.TitlebarDiscovery
 import io.github.univers629.spwtagworkbench.core.Diag
+import io.github.univers629.spwtagworkbench.core.PluginEnv
 import java.lang.reflect.Method
+import java.nio.file.Files
 
 /**
  * 顶部按钮的宿主适配层：把「结构发现出来的混淆方法」翻译成可调用的 [Method]。
@@ -65,6 +69,9 @@ object TitlebarHost {
      * **必须在后台线程调用**：完整扫描宿主 jar（4 万多个 class）需要时间，
      * 放主线程会让启动卡住。
      *
+     * 已测工件（[HostHookPoints.titlebarFor] 命中）直接取静态点位，
+     * **完全跳过扫描**；工件对不上才退回结构发现。
+     *
      * @param position 按钮排在宿主 Quick 的哪一侧（来自设置项）
      * @return 绑定成功返回 true
      */
@@ -76,7 +83,24 @@ object TitlebarHost {
                 java.nio.file.Path.of(
                     checkNotNull(host.protectionDomain.codeSource) { "host code source unavailable" }.location.toURI(),
                 )
-            val sites = TitlebarDiscovery.discover(source)
+            // 工件大小是「同版本号、不同打包」的廉价判据，只需一次 stat，不读内容
+            val artifactSize = runCatching { Files.size(source) }.getOrNull()
+            val staticPoint = HostHookPoints.titlebarFor(PluginEnv.hostVersion, artifactSize)
+            val sites =
+                if (staticPoint != null) {
+                    Diag.log("titlebar: 命中已测工件静态点位（零扫描，size=$artifactSize）")
+                    staticPoint.sites()
+                } else {
+                    // 未测版本：mount() 已经为点位校验建过索引（约 1.4 秒），复用它，
+                    // 别为标题栏再扫一遍同一个 111 MB 工件。索引不可用时才自己读。
+                    val shared = HostPointResolver.sharedIndex()
+                    if (shared != null) {
+                        Diag.log("titlebar: 复用点位解析的字节码索引（免二次扫描）")
+                        TitlebarDiscovery.discover(shared)
+                    } else {
+                        TitlebarDiscovery.discover(source)
+                    }
+                }
             val bound = TitlebarDiscovery.bind(sites.control, host.classLoader)
             val anchorSite = sites.anchor(position) ?: error("no anchor for position=$position")
 

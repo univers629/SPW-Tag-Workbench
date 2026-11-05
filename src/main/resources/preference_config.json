@@ -100,6 +100,41 @@
           "default_value": true
         },
         {
+          "type": "switch",
+          "key": "sources.itunes.enabled",
+          "title": "启用 iTunes 音源",
+          "summary": "在 Apple Music 曲库里检索封面与艺术家图；国内网络可能较慢，但结果干净",
+          "default_value": true
+        },
+        {
+          "type": "switch",
+          "key": "sources.lrclib.enabled",
+          "title": "启用 LRCLIB 音源",
+          "summary": "社区歌词库，逐行歌词命中率高，通常是响应最快的一个源",
+          "default_value": true
+        },
+        {
+          "type": "switch",
+          "key": "sources.netease.enabled",
+          "title": "启用网易云音源",
+          "summary": "检索网易云的封面、艺术家图与逐字（yrc）歌词",
+          "default_value": true
+        },
+        {
+          "type": "switch",
+          "key": "sources.qqmusic.enabled",
+          "title": "启用 QQ 音乐音源",
+          "summary": "检索 QQ 音乐的封面、艺术家图与逐字（qrc）歌词；请求过于频繁会被短暂限流",
+          "default_value": true
+        },
+        {
+          "type": "switch",
+          "key": "sources.kugou.enabled",
+          "title": "启用酷狗音源",
+          "summary": "检索酷狗的封面与逐字（krc）歌词",
+          "default_value": true
+        },
+        {
           "type": "button",
           "title": "开源项目",
           "summary": "查看源代码、使用说明与问题反馈",

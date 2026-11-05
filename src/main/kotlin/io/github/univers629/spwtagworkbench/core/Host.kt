@@ -20,9 +20,21 @@ object Host {
     private val loader: ClassLoader
         get() = Host::class.java.classLoader ?: ClassLoader.getSystemClassLoader()
 
-    /** 最近一次反射失败的说明，便于在界面上给出可见终态。 */
+    /**
+     * 最近一次反射失败的说明，便于在界面上给出可见终态。
+     *
+     * 写入方是任意线程上的 [guard]，读取方是界面/日志线程，故必须 volatile。
+     */
+    @Volatile
     var lastError: String? = null
         private set
+
+    /**
+     * [lastError] 的对外读取入口。
+     *
+     * 字段本身只写不读；启动期的 [sans] 会把它带进诊断日志，界面也可从这里取。
+     */
+    fun lastFailure(): String? = lastError
 
     private inline fun <T> guard(
         what: String,
@@ -31,7 +43,11 @@ object Host {
         try {
             block()
         } catch (t: Throwable) {
-            lastError = "$what: ${t.javaClass.simpleName} ${t.message.orEmpty().take(60)}"
+            val reason = "$what: ${t.javaClass.simpleName} ${t.message.orEmpty().take(60)}"
+            lastError = reason
+            // 每个失败点只记一行：guard 会在热路径（主题、播放条）上被反复调用，
+            // 但反射失败本身稀有，logOnce 让日志面板能看到原因又不会刷屏。
+            Diag.logOnceLazy("host:$what") { "host: 反射失败 $reason" }
             null
         }
 
@@ -46,13 +62,22 @@ object Host {
         }
     }
 
-    private fun config(name: String): Any? = guard("AppConfig.$name") { appConfig?.javaClass?.getMethod(name)?.invoke(appConfig) }
+    /**
+     * `AppConfig` 的 getter 方法缓存。
+     *
+     * 这些 getter 会被主题/播放条判定反复调用（每次读 `windowStyle`、`floatingMiniPlayer`），
+     * 不缓存的话每次都要 `getMethod` 反射查找（首次还要解析宿主类）。
+     */
+    private val configMethods = java.util.concurrent.ConcurrentHashMap<String, java.lang.reflect.Method>()
+
+    private fun config(name: String): Any? =
+        guard("AppConfig.$name") {
+            val instance = appConfig ?: return@guard null
+            val method = configMethods[name] ?: instance.javaClass.getMethod(name).also { configMethods[name] = it }
+            method.invoke(instance)
+        }
 
     val windowStyle: String get() = config("getSpwWindowStyle")?.toString() ?: "None"
-
-    /** 宿主是否启用了窗口材质（云母 / 亚克力 / 振动）。 */
-    val hasWindowMaterial: Boolean
-        get() = windowStyle != "None"
 
     /**
      * 是否深色主题。宿主 isDarkTheme 是 @Composable，无法反射调用，
@@ -124,6 +149,9 @@ object Host {
                 "misans.ttf" to ("MiSansPlain" to FontWeight.Normal),
             )
         fontStatus = if (loaded != null) "MiSans 已加载" else "MiSans 加载失败，回退默认字体"
+        // 字体是启动期必经路径（MainPlugin 会读 fontStatus，必然触发本 lazy）：
+        // 在这里带出 lastError，否则反射失败只写不读，日志里完全看不到。
+        lastFailure()?.let { Diag.log("host: 最近一次反射失败 $it") }
         loaded ?: FontFamily.Default
     }
 
@@ -153,37 +181,14 @@ object Host {
     fun rememberNavigator(): Any? = localNavigator?.current
 
     /**
-     * 宿主播放条底栏占用的高度（dp）。
-     *
-     * 只算**底栏自己占的那一块**，不含它与内容之间那段留白：
-     * - 非浮动底栏：74dp（贴窗口底边）；
-     * - 浮动胶囊：底边距 24 + 胶囊 64 = 88dp，胶囊顶边就在这个高度上。
-     *
-     * 之前浮动胶囊按 16 + 64 + 24 = 104dp 预留，把胶囊上方那段间距也计入，
-     * 内容底部因此多留一段空白。开关在未混淆的
-     * `com.xuncorp.voxzen.util.AppConfig.floatingMiniPlayer`，默认 true。
-     * 读不到时按浮动胶囊处理。
-     */
-    fun miniPlayerReservedDp(): Int {
-        val floating = guard("AppConfig.floatingMiniPlayer") {
-            val cls = Class.forName("com.xuncorp.voxzen.util.AppConfig", false, loader)
-            val instance = cls.getField("INSTANCE").get(null)
-            val prop = instance.javaClass.methods.firstOrNull {
-                it.name == "getFloatingMiniPlayer"
-            }
-            prop?.invoke(instance) as? Boolean
-        } ?: null
-        return when (floating) {
-            false -> 74
-            true -> 88
-            null -> 88
-        }
-    }
-
-    /**
      * 播放条对宽视图的占位方式。
      *
-     * @param heightDp 底栏自身占用的高度，见 [miniPlayerReservedDp]
+     * @param heightDp 底栏自身占用的高度：非浮动底栏 74dp（贴窗口底边）；
+     *   浮动胶囊 88dp（底边距 24 + 胶囊 64，胶囊顶边就在这个高度上）。
+     *   之前浮动胶囊按 104dp 预留，把胶囊上方那段间距也计入，底部多留一段空白。
+     *   开关在未混淆的 `com.xuncorp.voxzen.util.AppConfig.floatingMiniPlayer`，默认 true。
+     * @param floating 是否是浮动胶囊：贴底底栏必须整块让开；浮动胶囊是悬浮在内容之上的，
+     *   内容可以铺到窗口底边，只在滚动末尾留出它的高度即可
      * @param floating 是否是浮动胶囊：贴底底栏必须整块让开；浮动胶囊是悬浮在内容之上的，
      *   内容可以铺到窗口底边，只在滚动末尾留出它的高度即可
      */

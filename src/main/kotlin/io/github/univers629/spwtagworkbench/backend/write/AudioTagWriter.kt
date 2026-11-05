@@ -38,9 +38,12 @@ import org.jaudiotagger.tag.images.ArtworkFactory
 import org.jaudiotagger.tag.vorbiscomment.VorbisCommentTag
 import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.DosFileAttributeView
 import java.nio.file.attribute.DosFileAttributes
 import java.nio.file.attribute.FileTime
@@ -86,9 +89,9 @@ object AudioTagWriter {
         reloadLyricsForId: String? = null,
     ): WriteOutcome {
         val path = track.path
-        if (path.isBlank()) return WriteOutcome.failure(path, "曲目没有文件路径")
+        if (path.isBlank()) return WriteOutcome.failure(path, L10n.t("write.noPath"))
         val target = File(path)
-        if (!target.isFile) return WriteOutcome.failure(path, "文件不存在")
+        if (!target.isFile) return WriteOutcome.failure(path, L10n.t("write.fileMissing"))
         // **不做 canWrite() 硬拦截**：Windows 的 canWrite 走 access 检查，
         // 在映射盘 / 网络共享 / 虚拟机共享目录上会误报只读（文件本身可写）。
         // 这里只记日志，交给真实写入去判定，失败时再按异常给出准确原因。
@@ -96,7 +99,7 @@ object AudioTagWriter {
             Diag.log("write: canWrite=false 仍尝试写入 ${target.name}（共享目录可能误报）")
         }
         if (patch.isEmpty && cover == null && artistCovers.isEmpty()) {
-            return WriteOutcome.failure(path, "没有要写入的字段")
+            return WriteOutcome.failure(path, L10n.t("write.nothingToWrite"))
         }
 
         // MP4/M4A 的写前检查：加密文件、容器索引与真实数据对不上的文件都写不进去，
@@ -113,7 +116,7 @@ object AudioTagWriter {
         val targetPath = target.toPath()
         val parent =
             targetPath.toAbsolutePath().parent
-                ?: return WriteOutcome.failure(path, "文件没有父目录")
+                ?: return WriteOutcome.failure(path, L10n.t("write.noParentDir"))
 
         val attributes = snapshotAttributes(targetPath)
         val extension = target.name.substringAfterLast('.', missingDelimiterValue = "")
@@ -123,18 +126,22 @@ object AudioTagWriter {
             try {
                 Files.createTempFile(parent, ".${target.name}$TEMP_INFIX", suffix)
             } catch (t: Throwable) {
-                return WriteOutcome.failure(path, "无法创建临时文件：${describe(t)}")
+                return WriteOutcome.failure(path, L10n.t("write.tempCreateFailed", describe(t)))
             }
 
         var replaced = false
         try {
-            Files.copy(targetPath, temp, StandardCopyOption.REPLACE_EXISTING)
-            // 复制会带上源文件的只读属性（虚拟机共享目录、同步盘的占位文件常见）。
-            // 临时文件必须可写：标签库写盘前会做 canWrite 检查，只读会直接抛
-            // NoWritePermissionsException；收尾也删不掉只读文件。
-            makeWritable(temp)
-
-            val container = ContainerKind.detect(temp.toFile())
+            // 先识别容器：DFF 要整份重建，可以直接由原文件写进 temp，不必先复制一份
+            // 等大副本（4GB DFF 的磁盘峰值从 12GB 降到 8GB）。其余容器都在副本上
+            // 原地改标签，仍按原样先复制。
+            val container = ContainerKind.detect(target)
+            if (container != ContainerKind.DFF) {
+                Files.copy(targetPath, temp, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES)
+                // 复制会带上源文件的只读属性（虚拟机共享目录、同步盘的占位文件常见）。
+                // 临时文件必须可写：标签库写盘前会做 canWrite 检查，只读会直接抛
+                // NoWritePermissionsException；收尾也删不掉只读文件。
+                makeWritable(temp)
+            }
             // 只有一张艺术家图时沿用「写一张 type=8 封面」的既有路径，
             // 单图在所有容器上都成立；两张仅标签库路径支持。
             val singleArtist = cover == null && artistCovers.size == 1
@@ -150,7 +157,7 @@ object AudioTagWriter {
             } else if (container == ContainerKind.DFF) {
                 // DFF 把 ID3v2 放在 `ID3 ` 块里：重建块链，音频块原样保留
                 if (multiArtist.isNotEmpty()) return WriteOutcome.failure(path, MULTI_ARTIST_UNSUPPORTED)
-                writeDff(temp.toFile(), patch, effCover, effCoverType)
+                writeDff(target, temp.toFile(), patch, effCover, effCoverType)
                 verifyId3Tag(DffTags.read(temp.toFile()), patch, effCover, effCoverType)
             } else if (container == ContainerKind.OPUS) {
                 // Opus：注释在 Ogg 第二个逻辑包里；封面存 METADATA_BLOCK_PICTURE
@@ -195,11 +202,11 @@ object AudioTagWriter {
                 }
             }
 
-            // 5. 先删后改名
+            // 5. 落盘 + 替换
             // 原文件若是只读属性，Windows 连删除/改名都会拒绝：先临时去掉，
             // 写完由 restoreAttributes 按快照还原。
             makeWritable(targetPath)
-            replaceByDeleteThenRename(targetPath, temp)
+            replaceFile(temp, targetPath)
             replaced = true
 
             // 6. 还原属性
@@ -481,9 +488,7 @@ object AudioTagWriter {
                     readFirst(tag, fieldKey(field))
                 }
             if (!sameValue(field, actual, expected)) {
-                throw IOException(
-                    "回读校验失败：${field.label} 实际为「${actual.take(24)}」，期望「${expected.take(24)}」，原文件未替换",
-                )
+                throw IOException(L10n.t("write.verifyField", field.label, actual.take(24), expected.take(24)))
             }
         }
 
@@ -493,12 +498,10 @@ object AudioTagWriter {
             val artwork = artworkOfType(tag, coverType) ?: firstArtwork(tag)
             val bytes = artworkBytes(artwork)
             if (bytes == null || bytes.isEmpty()) {
-                throw IOException("回读校验失败：图片（type=$coverType）未写入，原文件未替换")
+                throw IOException(L10n.t("write.verifyPictureMissing", "type=$coverType"))
             }
             if (bytes.size != cover.bytes.size) {
-                throw IOException(
-                    "回读校验失败：图片（type=$coverType）大小 ${bytes.size} ≠ ${cover.bytes.size}，原文件未替换",
-                )
+                throw IOException(L10n.t("write.verifyPictureSize", "type=$coverType", bytes.size, cover.bytes.size))
             }
         }
 
@@ -513,9 +516,7 @@ object AudioTagWriter {
             val sizes = artworks.mapNotNull { artworkBytes(it)?.size }
             for (art in artistCovers) {
                 if (sizes.none { it == art.bytes.size }) {
-                    throw IOException(
-                        "回读校验失败：艺术家图（type=$PICTURE_ARTIST，${art.bytes.size} 字节）未写入，原文件未替换",
-                    )
+                    throw IOException(L10n.t("write.verifyArtistMissing", PICTURE_ARTIST, art.bytes.size))
                 }
             }
         }
@@ -689,7 +690,7 @@ object AudioTagWriter {
             try {
                 tag.setField(artwork)
             } catch (t2: Throwable) {
-                throw IOException("该格式不支持写入封面：${t2.javaClass.simpleName}")
+                throw IOException(L10n.t("write.coverUnsupported", t2.javaClass.simpleName))
             }
         }
     }
@@ -701,7 +702,7 @@ object AudioTagWriter {
         try {
             tag.setField(artwork)
         } catch (t: Throwable) {
-            throw IOException("该格式不支持写入封面：${t.javaClass.simpleName}")
+            throw IOException(L10n.t("write.coverUnsupported", t.javaClass.simpleName))
         }
     }
 
@@ -779,15 +780,21 @@ object AudioTagWriter {
         fields.remove("TDRC")
         val lyrics: String? =
             patch.value(TagField.Lyrics)?.let { if (it.isBlank()) null else it } ?: existing?.lyrics
-        // 注释同样有专用帧体（多 3 字节语言码），不能进 values。
+        // 注释同样有专用帧体（多 3 字节语言码 + 描述符），不能进 values。
         // 必须区分「补丁里没有这个键」与「补丁把它设为空」：后者是删除，
         // 若回退到旧值，注释将无法删除。
-        val comment: String? =
+        val commentText: String? =
             if (patch.has(TagField.Comment)) {
                 patch.value(TagField.Comment)?.takeIf { it.isNotBlank() }
             } else {
                 existing?.fields?.get("COMM")
             }
+        // 其余的 COMM 帧（iTunNORM / iTunSMPB 这类带描述符的）原样保留，
+        // 补丁只覆盖「空描述符」的那条主注释；设为空时连主注释一起删掉。
+        val comments = existing?.comments.orEmpty().toMutableList()
+        if (patch.has(TagField.Comment) && commentText == null) {
+            comments.removeAll { it.description.isEmpty() }
+        }
         // 原标签里的 TXXX 必须原样带过去：ReplayGain、MusicBrainz ID、iTunNORM
         // 都住在这里。补丁只覆盖它显式设置过的键，其余按键保留。
         val userTexts = LinkedHashMap<String, String?>(existing?.userTexts.orEmpty())
@@ -812,38 +819,103 @@ object AudioTagWriter {
             version = major,
             values = fields,
             lyrics = lyrics,
-            comment = comment,
+            comment = commentText,
             pictures = pictures,
             userTexts = userTexts,
+            comments = comments,
+            // 未解码帧（PRIV / UFID / POPM …）原样透传：
+            // 不带上的话，写一次标题就会把这些帧静默丢掉
+            rawFrames = existing?.rawFrames.orEmpty(),
         )
     }
 
-    /** 前置 ID3v2（AAC 裸流、带 ID3v2 的 TTA）：只重写前缀，音频不动。 */
+    /**
+     * 前置 ID3v2（AAC 裸流、带 ID3v2 的 TTA / MPC）：只重写前缀，音频不动。
+     *
+     * **全程流式**：旧写法 `readBytes()` → `copyOfRange` → `tagBytes + audio` →
+     * `writeBytes` 的峰值 ≈ 3× 文件大小（TTA / MPC 常见 500MB~2GB，>2GiB 直接失败）。
+     * 现在只把「头 + 标签本身」读进内存，音频区按 1 MiB 缓冲从原文件搬到临时文件，
+     * 再走 [replaceFile] 替换。
+     */
     private fun writeId3Prefix(
         file: File,
         patch: TagPatch,
         cover: CoverArt?,
         coverType: Int,
     ) {
-        val bytes = file.readBytes()
-        val existing = Id3v2.readAt(bytes, 0)
-        val oldSize = existing?.totalSize ?: 0
-        if (oldSize > bytes.size) throw IOException("ID3v2 标签长度超出文件大小，未写入")
+        val existing = readId3Tag(file)
+        val oldSize = (existing?.totalSize ?: 0).toLong()
+        val total = file.length()
+        if (oldSize > total) throw IOException(L10n.t("write.id3TooLong"))
         val tagBytes = buildId3TagBytes(existing, patch, cover, coverType)
-        val audio = bytes.copyOfRange(oldSize, bytes.size)
-        file.writeBytes(tagBytes + audio)
+        val parent = file.absoluteFile.parentFile ?: throw IOException(L10n.t("write.noParentDir"))
+        val temp = File.createTempFile(".${file.name}$TEMP_INFIX", ".tmp", parent)
+        try {
+            RandomAccessFile(temp, "rw").use { out ->
+                out.setLength(0)
+                out.write(tagBytes)
+                RandomAccessFile(file, "r").use { src ->
+                    src.seek(oldSize)
+                    val buf = ByteArray(PREFIX_COPY_BYTES)
+                    var remaining = total - oldSize
+                    while (remaining > 0) {
+                        val want = minOf(buf.size.toLong(), remaining).toInt()
+                        val n = src.read(buf, 0, want)
+                        if (n <= 0) throw IOException(L10n.t("write.audioCopyFailed", remaining))
+                        out.write(buf, 0, n)
+                        remaining -= n
+                    }
+                }
+            }
+            replaceFile(temp.toPath(), file.toPath())
+        } finally {
+            if (temp.exists()) temp.delete()
+        }
+    }
+
+    /** 前缀重写时搬音频区的缓冲大小。 */
+    private const val PREFIX_COPY_BYTES = 1 shl 20
+
+    /**
+     * 读文件开头的 ID3v2 标签，**只读头与标签本身**。
+     *
+     * 与 [Id3v2.read] 的唯一区别：声明长度超出文件时仍返回标签（`readAt` 会按头里的
+     * 长度给出 `totalSize`），好让调用方按原逻辑抛出「标签长度超出文件大小」，
+     * 而不是把它当成无标签文件 —— 那会把残缺的旧标签当成音频保留。
+     */
+    private fun readId3Tag(file: File): Id3v2.Tag? {
+        val total = file.length()
+        if (total < Id3v2.HEADER_SIZE) return null
+        RandomAccessFile(file, "r").use { raf ->
+            val head = ByteArray(Id3v2.HEADER_SIZE)
+            if (raf.read(head, 0, Id3v2.HEADER_SIZE) < Id3v2.HEADER_SIZE) return null
+            val header = Id3v2.header(head) ?: return null
+            val readSize = minOf(header.totalSize.toLong(), total).toInt()
+            if (readSize < Id3v2.HEADER_SIZE) return null
+            val buf = ByteArray(readSize)
+            raf.seek(0)
+            var read = 0
+            while (read < readSize) {
+                val n = raf.read(buf, read, readSize - read)
+                if (n <= 0) return null
+                read += n
+            }
+            return Id3v2.readAt(buf, 0)
+        }
     }
 
     /** DFF：标签是文件里的 `ID3 ` 块，重建块链后追加在末尾（音频块原样保留）。 */
     private fun writeDff(
-        file: File,
+        source: File,
+        target: File,
         patch: TagPatch,
         cover: CoverArt?,
         coverType: Int,
     ) {
-        val existing = DffTags.read(file)
+        val existing = DffTags.read(source)
         val tagBytes = buildId3TagBytes(existing, patch, cover, coverType)
-        DffTags.write(file, tagBytes)
+        // 直接写进调用方的临时目标：不再让 DffTags 另外建一份整文件副本
+        DffTags.writeInto(source, target, tagBytes)
     }
 
     /** 回读校验（AAC / DFF 共用）。 */
@@ -853,7 +925,7 @@ object AudioTagWriter {
         cover: CoverArt?,
         coverType: Int,
     ) {
-        if (tag == null) throw IOException("回读校验失败：ID3v2 标签未写入，原文件未替换")
+        if (tag == null) throw IOException(L10n.t("write.verifyTagMissing", "ID3v2"))
         val major = tag.major
         for ((field, expectedRaw) in patch.entries) {
             val expected = expectedRaw.trim()
@@ -865,16 +937,15 @@ object AudioTagWriter {
                     else -> tag.text(id3FrameId(field, major)).orEmpty()
                 }
             if (!sameValue(field, actual, expected)) {
-                throw IOException(
-                    "回读校验失败：${field.label} 实际为「${actual.take(24)}」，期望「${expected.take(24)}」，原文件未替换",
-                )
+                throw IOException(L10n.t("write.verifyField", field.label, actual.take(24), expected.take(24)))
             }
         }
         if (cover != null) {
             val type = if (coverType == PICTURE_ARTIST) PICTURE_ARTIST else PICTURE_FRONT_COVER
             val hit = tag.pictures.firstOrNull { it.type == type }
-            if (hit == null || hit.bytes.size != cover.bytes.size) {
-                throw IOException("回读校验失败：图片（ID3v2）大小不符，原文件未替换")
+                ?: throw IOException(L10n.t("write.verifyPictureMissing", "ID3v2"))
+            if (hit.bytes.size != cover.bytes.size) {
+                throw IOException(L10n.t("write.verifyPictureSize", "ID3v2", hit.bytes.size, cover.bytes.size))
             }
         }
     }
@@ -933,21 +1004,20 @@ object AudioTagWriter {
         cover: CoverArt?,
         coverType: Int,
     ) {
-        val comment = OggTags.read(file) ?: throw IOException("回读校验失败：OpusTags 未写入，原文件未替换")
+        val comment = OggTags.read(file) ?: throw IOException(L10n.t("write.verifyTagMissing", "OpusTags"))
         if (cover != null) {
             val type = if (coverType == PICTURE_ARTIST) PICTURE_ARTIST else PICTURE_FRONT_COVER
             val hit = OggTags.pictures(file).firstOrNull { it.type == type }
-            if (hit == null || hit.bytes.size != cover.bytes.size) {
-                throw IOException("回读校验失败：图片（Opus）大小不符，原文件未替换")
+                ?: throw IOException(L10n.t("write.verifyPictureMissing", "Opus"))
+            if (hit.bytes.size != cover.bytes.size) {
+                throw IOException(L10n.t("write.verifyPictureSize", "Opus", hit.bytes.size, cover.bytes.size))
             }
         }
         for ((field, expectedRaw) in patch.entries) {
             val expected = expectedRaw.trim()
             val actual = comment.text(oggKeyOf(field)).orEmpty()
             if (!sameValue(field, actual, expected)) {
-                throw IOException(
-                    "回读校验失败：${field.label} 实际为「${actual.take(24)}」，期望「${expected.take(24)}」，原文件未替换",
-                )
+                throw IOException(L10n.t("write.verifyField", field.label, actual.take(24), expected.take(24)))
             }
         }
     }
@@ -1011,25 +1081,21 @@ object AudioTagWriter {
         patch: TagPatch,
         cover: CoverArt?,
     ) {
-        val tag = ApeV2.read(file) ?: throw IOException("回读校验失败：APEv2 标签未写入，原文件未替换")
+        val tag = ApeV2.read(file) ?: throw IOException(L10n.t("write.verifyTagMissing", "APEv2"))
         for ((field, expectedRaw) in patch.entries) {
             val expected = expectedRaw.trim()
             val actual = tag.text(apeKeyOf(field)).orEmpty()
             if (!sameValue(field, actual, expected)) {
-                throw IOException(
-                    "回读校验失败：${field.label} 实际为「${actual.take(24)}」，期望「${expected.take(24)}」，原文件未替换",
-                )
+                throw IOException(L10n.t("write.verifyField", field.label, actual.take(24), expected.take(24)))
             }
         }
         if (cover != null) {
             val item =
                 tag.item(ApeV2.Key.COVER_FRONT)
-                    ?: throw IOException("回读校验失败：图片（APEv2）未写入，原文件未替换")
+                    ?: throw IOException(L10n.t("write.verifyPictureMissing", "APEv2"))
             val bytes = ApeV2.coverBytes(item.value)
             if (bytes.size != cover.bytes.size) {
-                throw IOException(
-                    "回读校验失败：图片（APEv2）大小 ${bytes.size} ≠ ${cover.bytes.size}，原文件未替换",
-                )
+                throw IOException(L10n.t("write.verifyPictureSize", "APEv2", bytes.size, cover.bytes.size))
             }
         }
     }
@@ -1037,7 +1103,34 @@ object AudioTagWriter {
     // ── 文件替换与属性 ──────────────────────────────────────────────────────
 
     /**
-     * 先删原文件，再改名临时文件。
+     * 用临时文件替换原文件，按「安全顺序」逐级降级。
+     *
+     * 1. `fsync` 临时文件：没有它，断电/崩溃后可能得到「改名成功但内容为空」的文件；
+     * 2. 优先 [StandardCopyOption.ATOMIC_MOVE]：要么旧文件、要么完整新文件，
+     *    不存在中间态；
+     * 3. 原子改名不可用时退回 [replaceByDeleteThenRename]（正在播放 / 被宿主打开、
+     *    网络共享等场景实测会失败），保留原有的恢复阶梯。
+     */
+    private fun replaceFile(
+        temp: Path,
+        target: Path,
+    ) {
+        runCatching {
+            FileChannel.open(temp, StandardOpenOption.WRITE).use { it.force(true) }
+        }.onFailure {
+            Diag.log("replace: fsync 失败（${it.javaClass.simpleName}），继续替换")
+        }
+        val atomic =
+            runCatching {
+                Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            }
+        if (atomic.isSuccess) return
+        Diag.log("replace: 原子改名失败（${atomic.exceptionOrNull()?.javaClass?.simpleName}），退回先删后改名")
+        replaceByDeleteThenRename(target, temp)
+    }
+
+    /**
+     * 先删原文件，再改名临时文件（[replaceFile] 的兜底路径）。
      *
      * 不止一次实测：`Files.move(REPLACE_EXISTING)` 覆盖正在播放 / 被宿主打开的文件不可靠。
      * 删除后若改名失败，尽力把临时文件内容写回原路径；**回填也失败时把临时文件
@@ -1079,7 +1172,7 @@ object AudioTagWriter {
                     }
                 }
             }
-            throw IOException("替换原文件失败：${describe(t)}")
+            throw IOException(L10n.t("write.replaceFailed", describe(t)))
         }
     }
 
@@ -1252,7 +1345,7 @@ object AudioTagWriter {
             AudioFileIO.write(audio)
 
             makeWritable(targetPath)
-            replaceByDeleteThenRename(targetPath, temp)
+            replaceFile(temp, targetPath)
             replaced = true
             restoreAttributes(targetPath, attributes)
             CoverStore.invalidate(path)
