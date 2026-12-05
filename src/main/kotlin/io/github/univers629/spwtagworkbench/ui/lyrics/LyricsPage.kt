@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.sp
 import io.github.univers629.spwtagworkbench.backend.source.GroupedCandidate
 import io.github.univers629.spwtagworkbench.backend.source.flattenLyricCandidates
 import io.github.univers629.spwtagworkbench.core.Card
+import io.github.univers629.spwtagworkbench.core.Diag
 import io.github.univers629.spwtagworkbench.core.EmptyState
 import io.github.univers629.spwtagworkbench.core.Glyph
 import io.github.univers629.spwtagworkbench.core.Host
@@ -229,7 +230,7 @@ private fun LyricCandidateList(interactive: Boolean) {
 
         is LyricMatch.Done -> {
             val groups = state.groups
-            // 不再按源分组：五个源摊平成一张表，同匹配等级内逐字优先。
+            // 不再按源分组：五个源摊平成一张表，已确认逐字的全部排在最前。
             // 每行副标题已带源名，摊平不损失信息；组间顺序（源权重）留作第三层 tie-break。
             //
             // **摊平只在结果集或逐字确认集变化时重做**：逐字粒度是补取回来的，
@@ -252,6 +253,18 @@ private fun LyricCandidateList(interactive: Boolean) {
                         )
                     }
                 }
+            // 顺序是本页最容易「看着像 bug」的东西：逐字是补取回来的，会分几批落位。
+            // 记一行完整顺序进 diag.log，「逐字没排到前面」这类反馈能直接对着日志看。
+            LaunchedEffect(rows) {
+                if (rows.isEmpty()) return@LaunchedEffect
+                Diag.log(
+                    "lyric-candidates: " +
+                        rows.joinToString(" | ") { row ->
+                            val c = row.item.candidate
+                            "${c.sourceLabel}/${c.title}#${row.item.level}${if (row.wordSynced) "·逐字" else ""}"
+                        },
+                )
+            }
             if (rows.isEmpty()) {
                 EmptyState(
                     glyph = "♪",

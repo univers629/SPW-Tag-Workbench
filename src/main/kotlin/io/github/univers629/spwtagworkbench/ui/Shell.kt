@@ -51,6 +51,7 @@ import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.layout.LayoutModifier
 import androidx.compose.ui.layout.MeasureResult
 import androidx.compose.ui.layout.MeasureScope
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalFocusManager
@@ -401,7 +402,6 @@ private fun WideView(onOpenLog: () -> Unit) {
     val anchor = remember { SpaceMetrics.anchor() ?: SpaceMetrics.fab() }
     var selfOrigin by remember { mutableStateOf(Offset.Zero) }
     var libraryOpen by remember { mutableStateOf(false) }
-    var sourcesOpen by remember { mutableStateOf(false) }
 
     Box(
         modifier =
@@ -411,7 +411,9 @@ private fun WideView(onOpenLog: () -> Unit) {
                 .onGloballyPositioned { selfOrigin = it.positionInWindow() }
                 .drawWithContent {
                     val progress = ShellState.progress
-                    val a = anchor
+                    // 收起（open=false）收敛到右上角 ✕，展开仍从召唤按钮铺开：
+                    // 点关闭后整块界面缩成 ✕ 本身再消失，方向朝右上。
+                    val a = if (ShellState.open) anchor else (SpaceMetrics.closeRect() ?: anchor)
                     if (progress >= 0.999f || a == null) {
                         Diag.logOnce("clip-off", "clip OFF progress=$progress anchor=$a")
                         drawContent()
@@ -472,8 +474,6 @@ private fun WideView(onOpenLog: () -> Unit) {
                 WideToolbar(
                     libraryOpen = libraryOpen,
                     onToggleLibrary = { libraryOpen = !libraryOpen },
-                    sourcesOpen = sourcesOpen,
-                    onToggleSources = { sourcesOpen = !sourcesOpen },
                     onOpenLog = onOpenLog,
                     onClose = { SpaceRouter.closeShell() },
                 )
@@ -509,13 +509,15 @@ private fun WideView(onOpenLog: () -> Unit) {
 /**
  * 顶部工具栏：只占主内容区上方一条，曲库列不受影响。
  * 最右侧设置入口位置固定，不受其它按钮增减影响。
+ *
+ * 「标签源」的开合不在这里：那五个开关是**主视图里常驻的一条音源条**
+ * （见 `WorkbenchPage` 的 `SourceStrip`），不藏在菜单里，也不放进宿主的
+ * 「模组管理」设置页。
  */
 @Composable
 private fun WideToolbar(
     libraryOpen: Boolean,
     onToggleLibrary: () -> Unit,
-    sourcesOpen: Boolean,
-    onToggleSources: () -> Unit,
     onOpenLog: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -545,55 +547,6 @@ private fun WideToolbar(
             Spacer(Modifier.width(4.dp))
             // 「匹配」按钮已删除：匹配的入口是「匹配选中 / 匹配当前」，
             // 原来那个只搜不写、结果无处可看，属于冗余。
-            Box {
-                ToolButton(
-                    label = L10n.t("shell.sourceGroup"),
-                    trailing = "▾",
-                    active = sourcesOpen,
-                    onClick = onToggleSources,
-                )
-                io.github.univers629.spwtagworkbench.core.MenuPopup(
-                    expanded = sourcesOpen,
-                    onDismiss = onToggleSources,
-                ) {
-                    io.github.univers629.spwtagworkbench.core.MenuRow(
-                        label = "iTunes · " + L10n.t("shell.capMetaCover"),
-                        checked = Settings.isSourceEnabled("itunes"),
-                        onClick = { Settings.setSourceEnabled("itunes", !Settings.isSourceEnabled("itunes")) },
-                    )
-                    io.github.univers629.spwtagworkbench.core.MenuRow(
-                        label = "LRCLIB · " + L10n.t("shell.capLyricsMeta"),
-                        checked = Settings.isSourceEnabled("lrclib"),
-                        onClick = { Settings.setSourceEnabled("lrclib", !Settings.isSourceEnabled("lrclib")) },
-                    )
-                    io.github.univers629.spwtagworkbench.core.MenuRow(
-                        label = "网易云 · " + L10n.t("shell.capLyricsMeta"),
-                        checked = Settings.isSourceEnabled("netease"),
-                        onClick = { Settings.setSourceEnabled("netease", !Settings.isSourceEnabled("netease")) },
-                    )
-                    io.github.univers629.spwtagworkbench.core.MenuRow(
-                        label = "QQ音乐 · " + L10n.t("shell.capLyricsMeta"),
-                        checked = Settings.isSourceEnabled("qqmusic"),
-                        onClick = { Settings.setSourceEnabled("qqmusic", !Settings.isSourceEnabled("qqmusic")) },
-                    )
-                    io.github.univers629.spwtagworkbench.core.MenuRow(
-                        label = "酷狗音乐 · " + L10n.t("shell.capLyricsMeta"),
-                        checked = Settings.isSourceEnabled("kugou"),
-                        onClick = { Settings.setSourceEnabled("kugou", !Settings.isSourceEnabled("kugou")) },
-                    )
-                    Spacer(Modifier.height(3.dp))
-                    io.github.univers629.spwtagworkbench.core.MenuRow(
-                        label = L10n.t("shell.enableAll"),
-                        showCheck = false,
-                        accent = Salt.accent,
-                        onClick = {
-                            listOf("itunes", "lrclib", "netease", "qqmusic", "kugou").forEach {
-                                Settings.setSourceEnabled(it, true)
-                            }
-                        },
-                    )
-                }
-            }
             ToolButton(
                 label = if (checked > 0) L10n.t("shell.matchSelectedCount", checked) else L10n.t("shell.matchSelected"),
                 onClick = { Repo.matchSelected() },
@@ -676,40 +629,19 @@ private fun WideToolbar(
             // 又用变宽的 ToolButton 做关闭，导致右侧比左侧松且不齐。
             LogButton(onClick = onOpenLog)
             SettingsButton()
-            // 关闭：与侧栏、曲库用同一个 ✕ 图标
-            IconToolButton(onClick = onClose) {
+            // 关闭：与侧栏、曲库用同一个 ✕ 图标。
+            // 位置登记给收起动画：点下去之后整块界面往这个矩形收敛。
+            IconToolButton(
+                onClick = onClose,
+                modifier =
+                    Modifier.onGloballyPositioned {
+                        val rect = it.boundsInWindow()
+                        if (SpaceMetrics.closeRect() != rect) SpaceMetrics.putClose(rect)
+                    },
+            ) {
                 Txt("✕", size = Glyph.small, color = palette.textSecondary, maxLines = 1)
             }
         }
-    }
-}
-
-/** 标签源下拉：显示两个源的启用状态，点击切换。 */
-@Composable
-private fun SourceRow(
-    label: String,
-    id: String,
-) {
-    val palette = Salt
-    val enabled = Settings.isSourceEnabled(id)
-    Row(
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .background(if (enabled) palette.selected else Color.Transparent)
-                .clickable { Settings.setSourceEnabled(id, !enabled) }
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Txt(
-            text = if (enabled) "✓" else "○",
-            size = Glyph.inline,
-            color = if (enabled) palette.accent else palette.textTertiary,
-            maxLines = 1,
-        )
-        Spacer(Modifier.width(8.dp))
-        Txt(label, size = T.caption, color = palette.textSecondary, maxLines = 1)
     }
 }
 
@@ -941,13 +873,15 @@ private fun IconToolButton(
     onClick: () -> Unit,
     /** 是否为「当前激活」状态（如曲库列已展开）。激活时底色高亮。 */
     active: Boolean = false,
+    /** 外部附加修饰符（如登记布局位置）。 */
+    modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
     val palette = Salt
     var hovered by remember { mutableStateOf(false) }
     Box(
         modifier =
-            Modifier
+            modifier
                 .size(32.dp)
                 .clip(RoundedCornerShape(9.dp))
                 .background(

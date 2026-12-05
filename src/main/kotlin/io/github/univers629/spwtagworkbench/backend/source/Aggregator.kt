@@ -746,11 +746,15 @@ data class GroupedCandidate(
 /**
  * 歌词候选的**扁平**列表：不再按源分组，五个源混在一张表里。
  *
- * 排序：匹配等级升序（越小越可信）→ 同等级内逐字优先 → 其余保持传入顺序
- * （`groups` 已按源权重排好，稳定排序会把它保留成第三层 tie-break）。
+ * 排序：**已确认逐字的全部排在最前** → 匹配等级升序（越小越可信）→
+ * 其余保持传入顺序（`groups` 已按源权重排好，稳定排序会把它保留成第三层 tie-break）。
  *
- * 为什么逐字不放到绝对第一位：逐字只说明**粒度**，不代表是同一首歌。
- * 让「level 3 的逐字翻唱」盖住「level 1 的逐行原唱」，等于用相关度换粒度。
+ * 为什么粒度排在第一层：逐字给的是能直接打轴 / 做卡拉OK 的完整信息，逐行只是文本，
+ * 用户翻候选表的第一诉求是「这份能不能打轴」。代价是「level 3 的逐字翻唱」会排到
+ * 「level 1 的逐行原唱」前面——这是刻意选的取舍：先按粒度分栏，再在**同一栏内**
+ * 按相关度排（同是逐字时原唱仍排在翻唱前，同是逐行时亦然）。
+ *
+ * 旧实现是「等级优先、同等级内逐字优先」，逐字被等级切散在各处，看起来像没生效。
  *
  * `isWordSynced` 只应对**已确认**的候选返回 true：没取过词的一律 false，
  * 顺序只在确认到逐字时改变，不因推测而调整。
@@ -762,6 +766,6 @@ fun flattenLyricCandidates(
     groups
         .flatMap { it.items }
         .sortedWith(
-            compareBy<GroupedCandidate> { it.level }
-                .thenByDescending(isWordSynced),
+            compareByDescending<GroupedCandidate> { isWordSynced(it) }
+                .thenBy { it.level },
         )

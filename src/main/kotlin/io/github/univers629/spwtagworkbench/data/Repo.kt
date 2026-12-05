@@ -45,6 +45,7 @@ import io.github.univers629.spwtagworkbench.backend.write.BatchWriter
 import io.github.univers629.spwtagworkbench.core.Diag
 import io.github.univers629.spwtagworkbench.core.Host
 import io.github.univers629.spwtagworkbench.core.LatestOnly
+import io.github.univers629.spwtagworkbench.core.Settings
 import io.github.univers629.spwtagworkbench.core.i18n.L10n
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -2296,6 +2297,10 @@ object Repo {
     /**
      * QQ 回放增益：本地标签没有、源侧已经给出时**暂存进草稿**。
      *
+     * 默认**不暂存**：由宿主「模组管理」页的 `sources.qqmusic.gain` 开关决定
+     * （[Settings.qqGainAutoStage]，默认关）。源侧增益是摘要型数据，检索歌词 /
+     * 封面时顺手改草稿，会让「只想看候选」变成「多了两行未保存字段」。
+     *
      * 只暂存、不落盘：进页浏览或检索不该直接改文件，与本地测量的
      * [measureReplayGain]（"只测不写"）以及封面/元数据的草稿策略保持一致。
      * 写入由用户点「保存」触发，与其它草稿同一条路径。
@@ -2310,6 +2315,7 @@ object Repo {
      * 缓存里存的是该源的**原始**候选，未经 `rank()` 过滤，不能直接取第一条使用。
      */
     private fun stageQqGainDraft() {
+        if (!Settings.qqGainAutoStage) return
         val meta = focused()
         if (!meta.isPresent || !meta.hasFile) return
         // 文件里已有 RG，或草稿里已经暂存过，都不覆盖

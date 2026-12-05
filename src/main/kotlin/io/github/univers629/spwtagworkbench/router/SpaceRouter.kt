@@ -112,6 +112,18 @@ object SpaceMetrics {
 
     fun fab(): Rect? = anchors["fab"]
 
+    /**
+     * 主视图右上角「关闭」按钮的矩形。
+     *
+     * 收起动画往这里收敛：点 ✕ 之后整块界面缩成 ✕ 本身再消失，
+     * 与展开时从召唤按钮（[fab] / [anchor]）铺开互为反向。
+     */
+    fun putClose(rect: Rect) {
+        anchors["close"] = rect
+    }
+
+    fun closeRect(): Rect? = anchors["close"]
+
     fun anchorPart(key: SharedKey): Rect? = anchors["part#${key.name}"]
 }
 

@@ -93,6 +93,18 @@ object Settings {
 
     fun isSourceEnabled(id: String): Boolean = sourceEnabled[id] ?: true
 
+    /**
+     * 检索到 QQ 的 `volume`（回放增益）时，是否自动预填进草稿。
+     *
+     * 默认**关闭**：源侧增益是摘要型数据，检索歌词 / 封面时顺手改掉草稿，
+     * 会让「只想看候选」变成「多了两行未保存字段」。开启后由
+     * `Repo.stageQqGainDraft` 在命中 QQ 候选时暂存，仍要用户点保存才落盘。
+     *
+     * 由宿主「模组管理」页的 `sources.qqmusic.gain` 开关控制。
+     */
+    var qqGainAutoStage by mutableStateOf(false)
+        private set
+
     /** 源开关变化标记：聚合器在下一次取可用源时消费并清空检索缓存。 */
     private val sourceToggleFlag = java.util.concurrent.atomic
         .AtomicBoolean(false)
@@ -290,14 +302,20 @@ object Settings {
                     else -> 3
                 }
             }.getOrDefault(3)
-        // 音源开关也从配置读，宿主「模组管理」页改完才能反映到工具栏下拉
+        // 音源开关也从配置读，宿主「模组管理」页改完才能反映到主视图的音源条
         for (id in sourceEnabled.keys.toList()) {
             sourceEnabled[id] =
                 runCatching {
                     config.get<Boolean>("sources.$id.enabled", true) ?: true
                 }.getOrDefault(true)
         }
+        qqGainAutoStage =
+            runCatching {
+                config.get<Boolean>(QQ_GAIN_KEY, false) ?: false
+            }.getOrDefault(false)
     }
+
+    private const val QQ_GAIN_KEY = "sources.qqmusic.gain"
 
     private const val SHOW_ARTIST_SLOTS_KEY = "view.showArtistSlots"
     private const val MATCHING_POLICY_KEY = "matching.policy"
