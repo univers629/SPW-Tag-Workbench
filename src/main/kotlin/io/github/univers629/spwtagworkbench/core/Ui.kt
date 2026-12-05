@@ -39,6 +39,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.platform.LocalDensity
@@ -91,7 +92,21 @@ data class Palette(
     val cardOverlay: Color,
     /** 遮罩：面板打开时调暗背后内容。 */
     val scrim: Color,
-)
+) {
+    /**
+     * 输入框空态提示（「未填写」）。
+     *
+     * 三级色还要给图标与说明文字用，不能整体再压淡；空态提示只出现在输入框里，
+     * 单独往卡面退一档。浅色退得多一些——否则它会和已填写的内容一样重。
+     */
+    val textPlaceholder: Color
+        get() =
+            lerp(
+                textTertiary,
+                if (dark) Color(0xFF2A2A2A) else Color(0xFFFFFFFF),
+                if (dark) 0.10f else 0.34f,
+            )
+}
 
 // ── 材质配方 ─────────────────────────────────────────────────────────────────
 // 叠加是线性的：结果 = 背景 × (1 - α) + 覆盖色 × α
@@ -120,8 +135,8 @@ private val darkMaterial =
         text = Color(0xFFEBEEF1),
         // **实色，不用 alpha**：文字叠在亚克力/云母底上再带透明度会更淡，
         // 大面积侧栏尤其明显。这里直接给等效亮度的实色，层次靠明度区分。
-        textSecondary = Color(0xFFC8CDD4),
-        textTertiary = Color(0xFFA8AEB8),
+        textSecondary = Color(0xFFD2D7DE),
+        textTertiary = Color(0xFFBAC0C9),
         accent = accentDark,
         accentOn = Color(0xFF0B1420),
         accentSoft = accentDark.copy(alpha = 0.18f),
@@ -147,9 +162,11 @@ private val lightAcrylic =
         border = Color(0xFF808080).copy(alpha = 0.28f),
         borderStrong = Color(0xFF808080).copy(alpha = 0.40f),
         text = Color(0xFF1E1715),
-        // **实色，不用 alpha**（同深色版）。取值与无材质回退的浅色一致。
-        textSecondary = Color(0xFF4A4A4A),
-        textTertiary = Color(0xFF737373),
+        // **实色，不用 alpha**（同深色版）。浅色亚克力后面的壁纸通常很亮，
+        // 原来的 0x4A / 0x73 叠在亮壁上贴近 AA 的 4.5:1 下限，小字号与图标发灰，
+        // 所以比无材质回退（0x3A / 0x5E）再提前压深一档。
+        textSecondary = Color(0xFF333333),
+        textTertiary = Color(0xFF595959),
         accent = accentLight,
         accentOn = Color.White,
         accentSoft = accentLight.copy(alpha = 0.14f),
@@ -186,10 +203,10 @@ private val darkSolid =
         border = Color(0xFF353535),
         borderStrong = Color(0xFF464646),
         text = Color(0xFFEFEFEF),
-        // 纯灰阶主题：原来 0xA2 / 0x6E 在 0x232323 背景上的对比度约 5.6:1 / 3.3:1，
-        // 三级低于 WCAG AA 的 4.5:1，所以显淡。抬到 0xBE / 0x8E 后约 7.6:1 / 4.6:1。
-        textSecondary = Color(0xFFBEBEBE),
-        textTertiary = Color(0xFF8E8E8E),
+        // 纯灰阶主题：0x2A2A2A 卡面上，次级 0xC6 / 三级 0x9C 约 8.4:1 / 5.2:1，
+        // 三级高于 WCAG AA 的 4.5:1；上一版 0xBE / 0x8E 只有 7.7:1 / 4.4:1。
+        textSecondary = Color(0xFFC6C6C6),
+        textTertiary = Color(0xFF9C9C9C),
         accent = accentDark,
         accentOn = Color(0xFF0B1420),
         accentSoft = Color(0xFF25313F),
@@ -214,10 +231,10 @@ private val lightSolid =
         border = Color(0xFFE4E4E4),
         borderStrong = Color(0xFFD0D0D0),
         text = Color(0xFF1C1C1C),
-        // 浅灰主题：0x90 在 0xFFFCFCFC 白底上对比度仅 3.2:1，低于 AA 的 4.5:1。
-        // 抬到 0x73 后约 4.6:1；次级同步提到 0x4A。
-        textSecondary = Color(0xFF4A4A4A),
-        textTertiary = Color(0xFF737373),
+        // 浅灰主题：0xFCFCFC 卡面上，次级 0x3A / 三级 0x5E 约 11.1:1 / 6.3:1；
+        // 上一版三级 0x73 只有 4.6:1，刚过 AA 下限，小字号仍偏淡。
+        textSecondary = Color(0xFF3A3A3A),
+        textTertiary = Color(0xFF5E5E5E),
         accent = accentLight,
         accentOn = Color(0xFFFFFFFF),
         accentSoft = Color(0xFFDCE9FB),
@@ -659,7 +676,7 @@ fun FieldBox(
         decorationBox = { inner ->
             Box(contentAlignment = Alignment.CenterStart) {
                 if (draft.isEmpty()) {
-                    Txt(text = placeholder, size = size, color = pal.textTertiary, maxLines = 1)
+                    Txt(text = placeholder, size = size, color = pal.textPlaceholder, maxLines = 1)
                 }
                 inner()
             }

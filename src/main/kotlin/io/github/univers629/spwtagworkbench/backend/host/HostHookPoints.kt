@@ -166,6 +166,7 @@ internal data class HostHookPoints(
             inClass: String,
             entries: List<String>,
             quickIndex: Int,
+            leftAnchor: String,
         ): TitlebarPoint =
             TitlebarPoint(
                 artifactSize = artifactSize,
@@ -176,7 +177,12 @@ internal data class HostHookPoints(
                         TitlebarDiscovery.HostMethod(owner, "\u037F", TITLEBAR_ENTRY_DESCRIPTOR)
                     },
                 quickIndex = quickIndex,
+                leftAnchor = entry(leftAnchor),
             )
+
+        /** 一个兄弟组件方法：名字与描述符 5 版一致，只有所在类不同。 */
+        private fun entry(owner: String): TitlebarDiscovery.HostMethod =
+            TitlebarDiscovery.HostMethod(owner, "\u037F", TITLEBAR_ENTRY_DESCRIPTOR)
 
         /** 1.19.0 标题栏：`ȅ` 内 6 个兄弟，Quick 在 `ӌ`(下标 4)。 */
         private val TITLEBAR_V1_19_0 =
@@ -193,6 +199,7 @@ internal data class HostHookPoints(
                         "androidx/compose/ui/\u04D6",
                     ),
                 quickIndex = 4,
+                leftAnchor = "androidx/compose/ui/\u04F4",
             )
 
         /** 1.19.1 标题栏：形状与 1.19.2 完全一致（同一张 R8 映射表）。 */
@@ -210,6 +217,7 @@ internal data class HostHookPoints(
                         "androidx/compose/ui/\u05E2",
                     ),
                 quickIndex = 4,
+                leftAnchor = "androidx/compose/ui/\u063A",
             )
 
         /** 1.19.2 标题栏：与 1.19.1 同名同序，仅工件字节数不同。 */
@@ -227,6 +235,7 @@ internal data class HostHookPoints(
                         "androidx/compose/ui/\u05E2",
                     ),
                 quickIndex = 4,
+                leftAnchor = "androidx/compose/ui/\u063A",
             )
 
         /**
@@ -250,6 +259,7 @@ internal data class HostHookPoints(
                         "androidx/compose/ui/\u074F",
                     ),
                 quickIndex = 4,
+                leftAnchor = "androidx/compose/ui/\u0755",
             )
 
         /**
@@ -274,6 +284,7 @@ internal data class HostHookPoints(
                         "androidx/compose/ui/\u06CB",
                     ),
                 quickIndex = 5,
+                leftAnchor = "androidx/compose/ui/\u0920",
             )
 
         /**
@@ -412,6 +423,14 @@ internal data class TitlebarPoint(
     val entries: List<TitlebarDiscovery.HostMethod>,
     /** [entries] 里宿主 Quick 按钮的下标。 */
     val quickIndex: Int,
+    /**
+     * 「入口插在 Quick 左侧」时挂靠的兄弟。
+     *
+     * 不能直接用 `entries[quickIndex - 1]`：1.20.0 紧挨 Quick 左边的是远程播放按钮，
+     * 被特性开关包在 `if` 里，宿主关掉该特性时它不会被组合，挂在它后面等于没有入口。
+     * 这里固化结构发现算出的**最近一个无条件兄弟**。
+     */
+    val leftAnchor: TitlebarDiscovery.HostMethod,
 ) {
     /** 还原成结构发现的产物，交给 [TitlebarHost] 走同一条绑定路径。 */
     fun sites(): TitlebarDiscovery.Sites =
@@ -421,5 +440,6 @@ internal data class TitlebarPoint(
             entries = entries,
             quick = entries.getOrElse(quickIndex) { entries.last() },
             quickIndex = quickIndex,
+            leftAnchor = leftAnchor,
         )
 }

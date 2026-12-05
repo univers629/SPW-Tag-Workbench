@@ -5,6 +5,10 @@ package io.github.univers629.spwtagworkbench.backend.host
 
 import io.github.univers629.spwtagworkbench.core.Diag
 import java.lang.classfile.ClassFile
+import java.lang.classfile.CodeElement
+import java.lang.classfile.Label
+import java.lang.classfile.Opcode
+import java.lang.classfile.instruction.BranchInstruction
 import java.lang.classfile.instruction.InvokeInstruction
 import java.lang.invoke.MethodType
 import java.lang.reflect.Method
@@ -103,11 +107,45 @@ object TitlebarDiscovery {
         val method: HostMethod,
         val access: Int,
         val calls: List<HostMethod>,
+        /**
+         * [calls] 里**没有被条件包裹**的那部分，顺序同 [calls]。
+         *
+         * 标题栏这一排里有被特性开关守着的按钮（例如「远程播放」只在默认值打开时组合）。
+         * 锚在这种按钮上，开关关掉的机器上 Hook 永远不会触发，按钮就整个不出现；
+         * 所以左侧插入点必须挑一个「方法一进来就会调用」的兄弟。
+         */
+        val unconditionalCalls: List<HostMethod> = calls,
     ) {
         val isStatic: Boolean get() = access and ACC_STATIC != 0
     }
 
     private const val ACC_STATIC = 0x0008
+
+    /**
+     * `if*` 系列跳转。
+     *
+     * `BranchInstruction` 同时覆盖 `goto`；只有条件跳转才表示「这段代码可能不执行」，
+     * `goto`（`while` 的回边、`if/else` 的接续）不构成条件包裹。
+     */
+    private val IF_OPCODES: Set<Opcode> =
+        setOf(
+            Opcode.IFEQ,
+            Opcode.IFNE,
+            Opcode.IFLT,
+            Opcode.IFGE,
+            Opcode.IFGT,
+            Opcode.IFLE,
+            Opcode.IF_ICMPEQ,
+            Opcode.IF_ICMPNE,
+            Opcode.IF_ICMPLT,
+            Opcode.IF_ICMPGE,
+            Opcode.IF_ICMPGT,
+            Opcode.IF_ICMPLE,
+            Opcode.IF_ACMPEQ,
+            Opcode.IF_ACMPNE,
+            Opcode.IFNULL,
+            Opcode.IFNONNULL,
+        )
 
     /**
      * 建立好的字节码索引，附带**完整性证据**。
@@ -153,6 +191,14 @@ object TitlebarDiscovery {
         val entries: List<HostMethod>,
         val quick: HostMethod,
         val quickIndex: Int,
+        /**
+         * 左侧插入点：Quick 左边**最近的、无条件组件**的兄弟。
+         *
+         * 紧邻 Quick 的兄弟可能是被特性开关守着的按钮，锚上去在不满足开关的机器上
+         * 永远不会触发；[leftAnchor] 退到最近的无条件兄弟。它与 Quick 之间若还有
+         * 被开关守着的按钮，插件按钮会排在那些按钮之前，仍在左侧。
+         */
+        val leftAnchor: HostMethod? = null,
     ) {
         /**
          * [inClass] 的 **JVM 名**（点分隔）。
@@ -164,16 +210,17 @@ object TitlebarDiscovery {
          */
         val inClassJvm: String get() = inClass.replace('/', '.')
 
-        /** 取某个落点对应的锚点：LEFT 取 Quick 的前一个兄弟，RIGHT 取 Quick 本身。 */
+        /** 取某个落点对应的锚点：LEFT 取左侧无条件兄弟，RIGHT 取 Quick 本身。 */
         fun anchor(position: Position): HostMethod? =
             when (position) {
                 Position.RIGHT -> quick
-                Position.LEFT -> entries.getOrNull(quickIndex - 1)
+                Position.LEFT -> leftAnchor ?: entries.getOrNull(quickIndex - 1)
             }
 
         /** 人类可读的诊断串，写进日志用于定位失败原因。 */
         fun describe(): String =
             "inClass=$inClass quick#$quickIndex/${entries.size} " +
+                "left=${leftAnchor?.name ?: "none"} " +
                 "control=${control.owner}.${control.name}"
     }
 
@@ -250,14 +297,26 @@ object TitlebarDiscovery {
         check(quickIndex >= 0) { "caption entry not found among ordered children" }
 
         // 7) 插入点必须唯一：同一类里对该锚点的调用只能有 1 处，否则 Hook 框架会拒绝。
-        //    LEFT 需要 Quick 前面还有一个兄弟可以锚定。
         check(quickIndex > 0) { "caption predecessor missing (quick is first child)" }
-        for (target in listOf(entries[quickIndex - 1], quick)) {
+
+        // 8) 左侧锚点退到「无条件调用」的兄弟。紧邻 Quick 的按钮可能被特性开关守着
+        //    （例如「远程播放」只在 `AppDefaults.REMOTE_PLAYBACK_ENABLED` 打开时组合），
+        //    锚在这种按钮上，开关关掉的机器上 Hook 永远不会触发、按钮整个不出现。
+        //    整个左侧都被条件包裹时保留紧邻兄弟当兜底：宁可位置偏一点，也不要静默消失。
+        val unconditionalLeft =
+            entries
+                .subList(0, quickIndex)
+                .lastOrNull { it in row.unconditionalCalls }
+        val leftAnchor = unconditionalLeft ?: entries[quickIndex - 1]
+        if (unconditionalLeft == null) {
+            Diag.log("titlebar: 左侧没有无条件兄弟，退回紧邻兄弟 ${leftAnchor.owner}.${leftAnchor.name}")
+        }
+        for (target in listOf(leftAnchor, quick)) {
             val count = index.callCount(inClass, target)
             check(count == 1) { "caption call site $target is not unique: $count" }
         }
 
-        return Sites(inClass, control, entries, quick, quickIndex)
+        return Sites(inClass, control, entries, quick, quickIndex, unconditionalLeft)
     }
 
     /**
@@ -361,17 +420,20 @@ object TitlebarDiscovery {
         val owner = model.thisClass().asInternalName()
         for (method in model.methods()) {
             val code = method.code().orElse(null) ?: continue
+            val elements = code.toList()
+            val guarded = guardedPositions(elements)
             val calls = ArrayList<HostMethod>(8)
-            for (element in code) {
-                if (element is InvokeInstruction) {
-                    calls.add(
-                        HostMethod(
-                            owner = element.owner().asInternalName(),
-                            name = element.name().stringValue(),
-                            descriptor = element.type().stringValue(),
-                        ),
+            val unconditional = ArrayList<HostMethod>(8)
+            for ((position, element) in elements.withIndex()) {
+                if (element !is InvokeInstruction) continue
+                val call =
+                    HostMethod(
+                        owner = element.owner().asInternalName(),
+                        name = element.name().stringValue(),
+                        descriptor = element.type().stringValue(),
                     )
-                }
+                calls.add(call)
+                if (!guarded[position]) unconditional.add(call)
             }
             into.add(
                 HostMethodBody(
@@ -383,9 +445,53 @@ object TitlebarDiscovery {
                         ),
                     access = method.flags().flagsMask(),
                     calls = calls,
+                    unconditionalCalls = unconditional,
                 ),
             )
         }
+    }
+
+    /**
+     * 标出「被条件分支罩住」的指令位置。
+     *
+     * 只认前向条件跳（`if*`）跳过的区间：`if (flag) { call() }` 编译成
+     * `ifle L; call(); L:`，调用落在 `(分支位置, 目标位置)` 之间，就是这个区间内的调用。
+     * `goto` 不参与判断——`while` 的回边是向后跳，不构成「这一条可能不执行」。
+     *
+     * Compose 自己的跳过优化 `if (composer.shouldExecute(...)) { 整个方法体 }` 要排除：
+     * 它包住的是**所有**子组件（含 Quick 本身），把它算成条件，整排按钮都会变成「可能不执行」。
+     *
+     * 启发式而非完整数据流：`if/else` 的 else 块里若恰好有调用，会被算成无条件。
+     * 用来挑标题栏的插入点是够的（那里只有「开关守着某个按钮」这一种形状），
+     * 判断结果只影响落点选择，不影响点位是否注册成功。
+     */
+    private fun guardedPositions(elements: List<CodeElement>): BooleanArray {
+        val guarded = BooleanArray(elements.size)
+        val labels = HashMap<Label, Int>()
+        elements.forEachIndexed { position, element ->
+            if (element is Label) labels.putIfAbsent(element, position)
+        }
+        for ((position, element) in elements.withIndex()) {
+            if (element !is BranchInstruction || element.opcode() !in IF_OPCODES) continue
+            if (isSkipGuard(elements, position)) continue
+            val target = labels[element.target()] ?: continue
+            for (inside in position + 1 until minOf(target, elements.size)) guarded[inside] = true
+        }
+        return guarded
+    }
+
+    /** 这个条件跳是不是 Compose 的 `if (composer.shouldExecute(...))` 跳过段。 */
+    private fun isSkipGuard(
+        elements: List<CodeElement>,
+        position: Int,
+    ): Boolean {
+        for (lookback in 1..3) {
+            val previous = elements.getOrNull(position - lookback) ?: return false
+            if (previous !is InvokeInstruction) continue
+            return previous.owner().asInternalName() == "androidx/compose/runtime/Composer" &&
+                previous.name().stringValue() == "shouldExecute"
+        }
+        return false
     }
 
     /**

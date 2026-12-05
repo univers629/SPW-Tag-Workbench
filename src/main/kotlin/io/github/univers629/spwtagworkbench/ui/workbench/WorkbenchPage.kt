@@ -51,8 +51,6 @@ import io.github.univers629.spwtagworkbench.core.Diag
 import io.github.univers629.spwtagworkbench.core.FieldBox
 import io.github.univers629.spwtagworkbench.core.Host
 import io.github.univers629.spwtagworkbench.core.LocalBottomScrollInset
-import io.github.univers629.spwtagworkbench.core.MenuPopup
-import io.github.univers629.spwtagworkbench.core.MenuRow
 import io.github.univers629.spwtagworkbench.core.Mono
 import io.github.univers629.spwtagworkbench.core.Salt
 import io.github.univers629.spwtagworkbench.core.Settings
@@ -115,8 +113,7 @@ private fun DeskDetail(modifier: Modifier = Modifier) {
     BoxWithConstraints(modifier.fillMaxSize()) {
         val leftWidth = minOf(LEFT_COLUMN_MAX_WIDTH, maxWidth * 0.5f)
         Column(Modifier.fillMaxSize()) {
-            // 音源下拉放在主视图顶部：开关不再挂在工具栏、也不进宿主的设置页。
-            SourceStrip(Modifier.padding(start = 14.dp, top = 8.dp, end = 14.dp))
+            // 音源下拉已并入顶部工具栏（与匹配、保存、放弃同一行），这里不再占一条。
             Row(
                 modifier =
                     Modifier
@@ -146,88 +143,6 @@ private fun DeskDetail(modifier: Modifier = Modifier) {
 
                 // 剩余宽度全部归歌词编辑卡，不再留空
                 LyricsEditorCard(meta, Modifier.weight(1f).fillMaxHeight())
-            }
-        }
-    }
-}
-
-// ── 音源开关条 ───────────────────────────────────────────────────────────────
-
-/**
- * 音源顺序与显示名：与聚合器检索顺序一致，改这里就够。
- *
- * 显示名走 i18n（`source.*`），品牌名在各语言里保持原样。
- */
-private val SOURCES: List<Pair<String, String>> =
-    listOf(
-        "itunes" to "source.itunes",
-        "lrclib" to "source.lrclib",
-        "netease" to "source.netease",
-        "qqmusic" to "source.qqmusic",
-        "kugou" to "source.kugou",
-    )
-
-/**
- * 主视图顶部的音源下拉：与原来的工具栏下拉一致，只是位置搬到了主视图。
- *
- * 按钮上显示「已启用 / 总数」，展开后逐项勾选；开关直接写回宿主配置
- * （[Settings.setSourceEnabled]），聚合器下一次取源时生效：关掉的源不再参与检索，
- * 候选列表里也不会再出现它的结果。
- */
-@Composable
-private fun SourceStrip(modifier: Modifier = Modifier) {
-    val pal = Salt
-    var open by remember { mutableStateOf(false) }
-    val enabledCount = SOURCES.count { Settings.isSourceEnabled(it.first) }
-    Row(
-        modifier = modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box {
-            Row(
-                modifier =
-                    Modifier
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(pal.hover)
-                        .clickable { open = !open }
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Txt(
-                    text = L10n.t("shell.sourceGroup"),
-                    size = T.caption,
-                    color = pal.textSecondary,
-                    maxLines = 1,
-                )
-                Spacer(Modifier.width(6.dp))
-                Txt(
-                    text = "$enabledCount/${SOURCES.size}",
-                    size = T.caption,
-                    color = if (enabledCount == 0) pal.textTertiary else pal.accent,
-                    maxLines = 1,
-                )
-                Spacer(Modifier.width(4.dp))
-                Txt(
-                    text = "▾",
-                    size = T.caption,
-                    color = pal.textTertiary,
-                    maxLines = 1,
-                )
-            }
-            MenuPopup(expanded = open, onDismiss = { open = false }, width = 200.dp) {
-                SOURCES.forEach { (id, labelKey) ->
-                    MenuRow(
-                        label = L10n.t(labelKey),
-                        checked = Settings.isSourceEnabled(id),
-                        onClick = { Settings.setSourceEnabled(id, !Settings.isSourceEnabled(id)) },
-                    )
-                }
-                MenuRow(
-                    label = L10n.t("shell.enableAll"),
-                    checked = false,
-                    showCheck = false,
-                    onClick = { SOURCES.forEach { Settings.setSourceEnabled(it.first, true) } },
-                )
             }
         }
     }

@@ -4,6 +4,7 @@
 package io.github.univers629.spwtagworkbench.core
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
 
 /**
@@ -111,11 +112,19 @@ internal fun hostPalette(
     forceOpaque: Boolean,
 ): Palette {
     val base = saltPalette(tokens.dark, material, forceOpaque)
+    // 宿主的次级色偏淡（浅色是 #8C8C8C，深色是 75% 白），叠在半透明卡片上更难看清，
+    // 浅色尤其明显。往正文色方向推一档，浅色推得多、深色推得少；两级都用实色，
+    // 宿主的 subText 在深色下带 alpha，直接沿用会在材质底上再淡一层。
+    val secondaryWeight = if (tokens.dark) 0.34f else 0.52f
+    // 深色下宿主的正文色与次级色几乎同色（#EBEEF1 / #E1E6EB），插值插不出层级，
+    // 所以三级改由次级色向底色退一档：两种主题都保留「次级比三级明显」的层次。
+    val mutedFade = if (tokens.dark) 0.16f else 0.22f
+    val mutedAnchor = if (tokens.dark) Color(0xFF1A1A1A) else Color(0xFFF5F5F5)
+    val secondary = lerp(tokens.subText, tokens.text, secondaryWeight).copy(alpha = 1f)
     return base.copy(
         text = tokens.text,
-        textSecondary = tokens.subText,
-        // 宿主的文字色只有两级，三级用 72% 的次级色表达（实色卡片上仍清晰）
-        textTertiary = tokens.subText.copy(alpha = 0.72f),
+        textSecondary = secondary,
+        textTertiary = lerp(secondary, mutedAnchor, mutedFade).copy(alpha = 1f),
         accent = tokens.highlight,
         accentOn = tokens.onHighlight,
         accentSoft = tokens.highlight.copy(alpha = 0.16f),

@@ -70,6 +70,8 @@ import io.github.univers629.spwtagworkbench.core.Host
 import io.github.univers629.spwtagworkbench.core.HostMaterial
 import io.github.univers629.spwtagworkbench.core.LocalBottomScrollInset
 import io.github.univers629.spwtagworkbench.core.LocalPalette
+import io.github.univers629.spwtagworkbench.core.MenuPopup
+import io.github.univers629.spwtagworkbench.core.MenuRow
 import io.github.univers629.spwtagworkbench.core.Mono
 import io.github.univers629.spwtagworkbench.core.Palette
 import io.github.univers629.spwtagworkbench.core.PluginEnv
@@ -510,9 +512,8 @@ private fun WideView(onOpenLog: () -> Unit) {
  * 顶部工具栏：只占主内容区上方一条，曲库列不受影响。
  * 最右侧设置入口位置固定，不受其它按钮增减影响。
  *
- * 「标签源」的开合不在这里：那五个开关是**主视图里常驻的一条音源条**
- * （见 `WorkbenchPage` 的 `SourceStrip`），不藏在菜单里，也不放进宿主的
- * 「模组管理」设置页。
+ * 「标签源」的开关也在这一行里（[SourcePicker]），紧随侧栏按钮，只写名字不写启用数量：
+ * 主视图不再单独占一条音源条，开关也不藏进菜单或宿主的「模组管理」设置页。
  */
 @Composable
 private fun WideToolbar(
@@ -545,6 +546,7 @@ private fun WideToolbar(
                 )
             }
             Spacer(Modifier.width(4.dp))
+            SourcePicker()
             // 「匹配」按钮已删除：匹配的入口是「匹配选中 / 匹配当前」，
             // 原来那个只搜不写、结果无处可看，属于冗余。
             ToolButton(
@@ -641,6 +643,52 @@ private fun WideToolbar(
             ) {
                 Txt("✕", size = Glyph.small, color = palette.textSecondary, maxLines = 1)
             }
+        }
+    }
+}
+
+/**
+ * 音源开关：工具栏里一个普通文字按钮，展开后逐项勾选。
+ *
+ * 与同排的「匹配选中」同形（[ToolButton]），只用 `trailing = "▾"` 提示可展开，
+ * 不另加底色、不换字号。开关直接写回宿主配置（[Settings.setSourceEnabled]），
+ * 聚合器下一次取源时生效：关掉的源不再参与检索，候选里也不会再出现它的结果。
+ */
+private val SOURCES: List<Pair<String, String>> =
+    listOf(
+        "itunes" to "source.itunes",
+        "lrclib" to "source.lrclib",
+        "netease" to "source.netease",
+        "qqmusic" to "source.qqmusic",
+        "kugou" to "source.kugou",
+    )
+
+/** 工具栏上的音源下拉：紧跟侧栏按钮，展开后逐项切换并支持一键全开。 */
+@Composable
+private fun SourcePicker() {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        ToolButton(
+            label = L10n.t("shell.sourceGroup"),
+            trailing = "▾",
+            active = open,
+            onClick = { open = !open },
+        )
+        MenuPopup(expanded = open, onDismiss = { open = false }) {
+            SOURCES.forEach { (id, labelKey) ->
+                MenuRow(
+                    label = L10n.t(labelKey),
+                    checked = Settings.isSourceEnabled(id),
+                    onClick = { Settings.setSourceEnabled(id, !Settings.isSourceEnabled(id)) },
+                )
+            }
+            MenuRow(
+                label = L10n.t("shell.enableAll"),
+                checked = false,
+                showCheck = false,
+                accent = Salt.accent,
+                onClick = { SOURCES.forEach { Settings.setSourceEnabled(it.first, true) } },
+            )
         }
     }
 }
