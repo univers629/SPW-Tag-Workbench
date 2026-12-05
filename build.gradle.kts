@@ -5,7 +5,7 @@ plugins {
     kotlin("jvm") version "2.4.20"
     kotlin("kapt") version "2.4.20"
     id("org.jetbrains.kotlin.plugin.compose") version "2.4.20"
-    id("com.xuncorp.spw.workshop") version "0.1.0-dev23"
+    id("com.xuncorp.spw.workshop") version "0.1.0-dev25"
     id("org.jlleitschuh.gradle.ktlint") version "12.1.2"
 }
 
@@ -37,6 +37,11 @@ dependencies {
     compileOnly(kotlin("stdlib"))
     compileOnly(libs.spw.workshop.api)
     kapt(libs.spw.workshop.api)
+
+    // 宿主 1.20.0 起内置未混淆的 SaltUI 3.1.0，插件可直接读 SaltTheme 取宿主配色。
+    // 1.19.x 宿主只有被混淆的片段（无 SaltTheme），所以取色路径必须先探测，
+    // 见 core/SaltThemeAccess.kt 的注释。
+    compileOnly(libs.salt.ui)
 
     compileOnly(libs.compose.ui)
     compileOnly(libs.compose.foundation)

@@ -47,4 +47,23 @@ object HostVersion {
         if (v.size >= 2) return "${v[0]}.${v[1]}"
         return raw?.trim().orEmpty().ifEmpty { "unknown" }
     }
+
+    /**
+     * 宿主版本是否达到 `major.minor`。
+     *
+     * 用于**按版本引入的公共 API**：宿主的 API 是随宿主一起发布的，
+     * 目标版本上没有的方法在调用点会抛 `NoSuchMethodError`（不是异常，是错误）。
+     * 因此调用前必须先问这条判据，而不是 try/catch。
+     *
+     * 不可解析的版本一律判 false：宁可不调用新 API，也不在未知宿主上冒险。
+     */
+    fun atLeast(
+        raw: String?,
+        major: Int,
+        minor: Int,
+    ): Boolean {
+        val v = parse(raw)
+        if (v.size < 2) return false
+        return if (v[0] != major) v[0] > major else v[1] >= minor
+    }
 }

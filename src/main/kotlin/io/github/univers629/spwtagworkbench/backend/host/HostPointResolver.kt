@@ -30,10 +30,16 @@ import java.nio.file.Path
  *
  * | 点位 | 能否结构发现 | 依据 |
  * | --- | --- | --- |
- * | 层级 B `navCaller` | 能 | 「唯一 invoke `AppNavigationKt.AppNavigation` 的外部类」在 1.19.0～1.19.3 唯一命中 |
- * | 层级 A 三点 | 不能 | 判据仍留 2 个候选，无原则性区分；只走静态表 + 校验 |
+ * | 层级 B `navCaller` | 能 | 「唯一 invoke `AppNavigationKt.AppNavigation` 的外部类」在 1.19.0～1.20.0 五个工件上唯一命中 |
+ * | 层级 A 三点 | 能（2026-12-05 起） | 外壳入口形状 [TOP_LEVEL_ENTRY_PATTERN] + 唯一外部调用者，五个工件上唯一命中 |
+ * | `PiscesMediaItem` id getter | 不能 | 六个同形 getter，只能校验静态值 |
  *
- * 层级 A 校验不过即返回 null，由调用方退回层级 B —— 这正是它原有的降级路径。
+ * 层级 A 的旧结论「无原则性区分」已被推翻：引用全部锚点的类在 1.20.0 上有 3 个，
+ * 但只有外壳带 `(内容, 布尔, 状态, Composer, I)` 这个入口描述符，
+ * 见 [discoverTopLevel]。判据在 1.19.0／1.19.1／1.19.2／1.19.3／1.20.0 上都恰好命中 1 个候选，
+ * 因此未知版本不再只能退回层级 B。
+ *
+ * 校验不过即返回 null，由调用方退回层级 B —— 这正是它原有的降级路径。
  */
 object HostPointResolver {
     private const val NAV_CLASS_INTERNAL = "com/xuncorp/voxzen/ui/navigation/AppNavigationKt"
@@ -66,6 +72,20 @@ object HostPointResolver {
             "com/xuncorp/voxzen/ui/navigation/Navigator",
             "com/xuncorp/voxzen/ui/component/PlayerSheetState",
         )
+
+    /**
+     * 层级 A 外壳的**入口形状**：`(内容, 布尔, 状态, Composer, I)`。
+     *
+     * 混淆会让类名与方法名全部变掉，但**参数个数与顺序由源码决定**：
+     * 外壳 Composable 收一个内容槽、一个布尔开关、一个状态对象与 Composer。
+     * 1.19.0～1.20.0 五个工件上，这个描述符在每个版本里只命中一个类，
+     * 且同一个类里只有它被**一个外部类调用恰好一次**。
+     *
+     * 判据不能放宽成「被外部调用一次」：内容区（`ҹ`/`ୡ`/`ʜ`）同样被同一个外部类
+     * 调用一次，两者只能靠入口形状分开。
+     */
+    private val TOP_LEVEL_ENTRY_PATTERN =
+        Regex("""^\(L[^;]+;ZL[^;]+;Landroidx/compose/runtime/Composer;I\)V$""")
 
     /** 索引缓存：一次进程内只建立一次。 */
     @Volatile
@@ -140,21 +160,47 @@ object HostPointResolver {
     /**
      * 层级 A 三点 `(className, methodName, inClass)`。
      *
-     * 未知版本先校验（角色 + 调用点），不过即返回 null，由调用方退回层级 B。
-     * 索引不可用时同样返回 null：宁可退回层级 B，也不要让未验证点位上线。
+     * - 已测工件：直取静态表，不建索引。
+     * - 版本号已测但工件指纹不符，或版本未知：建索引后**先结构发现**，
+     *   发现不出口子才退回「校验静态值」；两者都不过则返回 null（退回层级 B）。
+     *
+     * 发现优先于校验：静态表只对量过的那份工件成立，发现依据的是跨版本稳定的形状，
+     * 在热修包上更可能命中。
      */
     fun resolveTopLevel(): Triple<String, String, String>? {
         val version = PluginEnv.hostVersion
-        val triple = HostHookPoints.forVersion(version).topLevel() ?: return null
-        if (HostHookPoints.trustedForThisHost(version, artifactSize())) return triple
+        val static = HostHookPoints.forVersion(version).topLevel()
+        if (static != null && HostHookPoints.trustedForThisHost(version, artifactSize())) {
+            return static
+        }
 
         val idx =
             index() ?: run {
                 Diag.log("host-points: 索引不可用，层级 A 放弃（改用层级 B）")
                 return null
             }
-        val reason = verifyTopLevel(idx, triple)
-        if (reason == null) return triple
+
+        val discovered = discoverTopLevel(idx)
+        if (discovered != null) {
+            Diag.log(
+                "host-points: 层级 A=${discovered.first}.${discovered.second} inClass=${discovered.third} " +
+                    "source=discovered version=${HostVersion.label(version)}",
+            )
+            return discovered
+        }
+        if (static == null) {
+            Diag.log("host-points: 层级 A 无静态点位且结构发现失败，改用层级 B")
+            return null
+        }
+
+        val reason = verifyTopLevel(idx, static)
+        if (reason == null) {
+            Diag.log(
+                "host-points: 层级 A=${static.first}.${static.second} inClass=${static.third} " +
+                    "source=verified version=${HostVersion.label(version)}",
+            )
+            return static
+        }
 
         Diag.log("host-points: 层级 A 校验失败（$reason），改用层级 B")
         return null
@@ -301,6 +347,65 @@ object HostPointResolver {
             return null
         }
         return caller.replace('/', '.')
+    }
+
+    /**
+     * 结构发现层级 A 三点：外壳类 + 入口方法名 + 调用外壳的那个类。
+     *
+     * 两道判据组合，缺一不可：
+     *
+     * 1. **角色**：候选类必须引用 [TOP_LEVEL_ANCHORS] 的全部锚点。
+     *    1.20.0 上满足这条的有 3 个类（CompositionLocal 持有者、外壳、内容区），
+     *    单靠它还分不开。
+     * 2. **入口形状**：候选类里存在一个方法，描述符匹配 [TOP_LEVEL_ENTRY_PATTERN]，
+     *    且被**另一个类**调用恰好 1 次。内容区的入口是
+     *    `(内容, 状态, 状态, Modifier, Composer, II)`（6 参、无中间布尔），
+     *    CompositionLocal 持有者的是 `(Function2, Composer, I)`，两者都不匹配。
+     *
+     * 命中数必须**恰好 1**：0 个说明判据在本版本上失效，多个说明判据不够强，
+     * 两种情况都返回 null 由调用方降级，不允许取首个候选。
+     *
+     * @return `(className, methodName, inClass)`，均为 JVM 名（点分隔）。
+     */
+    fun discoverTopLevel(index: TitlebarDiscovery.HostBytecodeIndex): Triple<String, String, String>? {
+        // 角色判据：先按锚点引用把候选收到 3 个左右，再做形状匹配。
+        val anchorRefs = HashMap<String, MutableSet<String>>()
+        for (body in index.methods) {
+            val refs = anchorRefs.getOrPut(body.method.owner) { HashSet() }
+            for (call in body.calls) refs.add(call.owner)
+        }
+        val candidates =
+            anchorRefs.filterValues { refs -> TOP_LEVEL_ANCHORS.all { it in refs } }.keys
+        if (candidates.isEmpty()) {
+            Diag.log("host-points: 层级 A 发现失败，没有引用全部锚点的类")
+            return null
+        }
+
+        // 形状判据：候选类里「被另一个类唯一调用一次」的入口形状方法。
+        val hits = LinkedHashSet<Triple<String, String, String>>()
+        for (candidate in candidates) {
+            val entryPoints =
+                index.methods.filter {
+                    it.method.owner == candidate && TOP_LEVEL_ENTRY_PATTERN.matches(it.method.descriptor)
+                }
+            for (entry in entryPoints) {
+                for (caller in index.methods) {
+                    if (caller.method.owner == candidate) continue
+                    if (caller.calls.count { it == entry.method } != 1) continue
+                    hits += Triple(candidate, entry.method.name, caller.method.owner)
+                }
+            }
+        }
+
+        if (hits.size != 1) {
+            Diag.log(
+                "host-points: 层级 A 发现失败，候选 ${hits.size} 个：" +
+                    hits.take(4).joinToString { "${it.first}.${it.second} <- ${it.third}" },
+            )
+            return null
+        }
+        val hit = hits.single()
+        return Triple(hit.first.replace('/', '.'), hit.second, hit.third.replace('/', '.'))
     }
 
     /**

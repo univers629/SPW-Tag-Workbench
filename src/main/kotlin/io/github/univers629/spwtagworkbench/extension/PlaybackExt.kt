@@ -24,12 +24,13 @@ class PlaybackExt : PlaybackExtensionPoint {
 
     override fun onPositionUpdated(position: Long) {
         if (Repo.stopped) return
-        Repo.postOnMain { Repo.onPosition(position) }
+        // 高频回调：合并成「最新位置的一次投递」，不逐个事件排主线程任务
+        Repo.postPosition(position)
     }
 
     override fun onSeekTo(position: Long) {
         if (Repo.stopped) return
-        Repo.postOnMain { Repo.onPosition(position) }
+        Repo.postPosition(position)
     }
 
     override fun onLyricsLinesUpdated(lyricsLines: List<PlaybackExtensionPoint.LyricsLine>) {

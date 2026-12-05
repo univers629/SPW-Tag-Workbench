@@ -5,7 +5,6 @@ package io.github.univers629.spwtagworkbench.core.i18n
 
 import io.github.univers629.spwtagworkbench.backend.model.TagField
 import io.github.univers629.spwtagworkbench.core.Diag
-import io.github.univers629.spwtagworkbench.core.HostLanguage
 import java.util.Properties
 
 /**
@@ -20,21 +19,48 @@ object L10n {
     private var english: Map<String, String> = emptyMap()
     private var chinese: Map<String, String> = emptyMap()
 
+    @Volatile
+    private var requested: String = ""
+
     /** 当前生效语言。 */
     val lang: Lang get() = current
 
-    /** 按语言标签安装文案表；插件启动时调用一次。 */
+    /**
+     * 按语言标签确定本次启用使用的文案表。
+     *
+     * **这里不读文件**：`start()` 在宿主界面线程上执行，而加载两条 properties 实测要 97ms
+     * （首次触发 `java.util.Properties` 与 zip 读取的类初始化，见
+     * `perf: start 总计 …［env=… l10n=…］`）。真正的读取交给 [load]，由后台线程预热，
+     * 万一界面先查表，[t] 会同步兜底，保证任何情况下都不会显示原始 key。
+     */
     fun install(tag: String) {
-        current = Lang.resolve(tag)
-        chinese = load(Lang.ZH)
-        english = load(Lang.EN)
+        val resolved = Lang.resolve(tag)
+        if (resolved != current) {
+            primary = emptyMap()
+            english = emptyMap()
+            chinese = emptyMap()
+        }
+        current = resolved
+        requested = tag
+    }
+
+    /**
+     * 读入文案表；重复调用无副作用（已加载就直接返回）。
+     *
+     * 由启动后的后台线程调用，也可由首次 [t] 兜底触发。
+     */
+    @Synchronized
+    fun load() {
+        if (primary.isNotEmpty()) return
+        chinese = loadBundle(Lang.ZH)
+        english = loadBundle(Lang.EN)
         primary =
             when (current) {
                 Lang.ZH -> chinese
                 Lang.EN -> english
-                else -> load(current)
+                else -> loadBundle(current)
             }
-        Diag.log("i18n: tag=$tag lang=${current.tag} keys=${primary.size}")
+        Diag.log("i18n: tag=$requested lang=${current.tag} keys=${primary.size}")
     }
 
     /** 取文案；[args] 会按 `String.format` 规则替换占位符。 */
@@ -42,8 +68,9 @@ object L10n {
         key: String,
         vararg args: Any?,
     ): String {
+        // 后台预热还没完成时（例如宿主启动后立即组合插件界面）在这里同步补齐
         if (primary.isEmpty()) {
-            install(HostLanguage.effectiveTag())
+            load()
         }
         val raw = primary[key] ?: english[key] ?: chinese[key] ?: key
         return if (args.isEmpty()) raw else raw.format(*args)
@@ -73,7 +100,7 @@ object L10n {
             TagField.Lyrics -> field.tagKey
         }
 
-    private fun load(lang: Lang): Map<String, String> {
+    private fun loadBundle(lang: Lang): Map<String, String> {
         val name = "/i18n/strings-${lang.tag}.properties"
         val stream = L10n::class.java.getResourceAsStream(name) ?: run {
             Diag.log("i18n: 缺少资源 $name")

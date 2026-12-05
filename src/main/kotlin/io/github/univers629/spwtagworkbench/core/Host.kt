@@ -80,6 +80,27 @@ object Host {
     val windowStyle: String get() = config("getSpwWindowStyle")?.toString() ?: "None"
 
     /**
+     * 宿主窗口材质名（`AppConfig.getWallpaperMaterialType()`），读不到时为 null。
+     *
+     * 1.20.0 起宿主不再混淆 SaltUI，这里读得到
+     * `None` / `BlurryGlass` / `Acrylic` / `Mica` / `Premium`；
+     * 1.19.0～1.19.3 的 `MaterialType` 与 `SpwWindowStyle` 都被混淆成单码点，
+     * 读出来只是不可比较的标识，交给 [materialOf] 降级处理。
+     */
+    val materialType: String? get() = config("getWallpaperMaterialType")?.toString()
+
+    /** 归一后的窗口材质，见 [materialOf]。 */
+    val material: HostMaterial get() = materialOf(materialType, windowStyle)
+
+    /**
+     * 窗口是否启用了材质（亚克力／云母／模糊）。
+     *
+     * 取代原先的 `windowStyle != "None"`：那条判据在宿主混淆枚举名之后，
+     * 只要反射成功就恒为 true，等于「总是认为有材质」。
+     */
+    val materialAvailable: Boolean get() = material != HostMaterial.NONE
+
+    /**
      * 是否深色主题。宿主 isDarkTheme 是 @Composable，无法反射调用，
      * 因此按指南的近似策略：显式 Light / Dark 直读，FollowSystem 退化为系统主题。
      */
@@ -375,3 +396,65 @@ object Host {
         }
     }
 }
+
+/**
+ * 归一后的宿主窗口材质。
+ *
+ * 1.20.0 起宿主不再混淆 SaltUI，`MaterialType` 的五个枚举值按原名可读，
+ * 所以这里逐档保留，配方与诊断日志都要用到具体材质名。
+ * 1.19.x 的 `MaterialType` 是单码点混淆名，只走 [materialOf] 回退分支，
+ * 结果只会是 [NONE] 或 [ACRYLIC]。
+ */
+enum class HostMaterial {
+    NONE,
+    MICA,
+    ACRYLIC,
+
+    /** 1.20.0 新增的 Glass 玻璃效果（Windows 亚克力/云母之上的模糊层）。 */
+    BLURRY_GLASS,
+
+    /** 1.20.0 新增：宿主的高级材质层（比亚克力更重的模糊）。 */
+    PREMIUM,
+}
+
+/**
+ * 把宿主两个材质来源归一到 [HostMaterial]。
+ *
+ * 判据分层的原因：混淆状态随宿主版本变化，**语义可读性**不能假设；
+ * 而两个来源在新的宿主上会互相矛盾，冲突时必须以「窗口真的透不透」为准。
+ *
+ * 1. `SpwWindowStyle` 可读且是 `None` → [NONE]。这是**第一优先**：Win10 实测
+ *    `MaterialType=Premium` 但 `SpwWindowStyle=None`，宿主窗口在不支持材质的环境里
+ *    仍会自绘实色底，照 `MaterialType` 做透明页只会在实色底上挖个洞。
+ * 2. `MaterialType` 名字可读（1.20.0 起宿主不再混淆 SaltUI）→ 直接按名字判：
+ *    `None` 无材质、含 `Mica` 云母、含 `Glass` 玻璃、含 `Premium` 高级层，
+ *    其余（`Acrylic`）为亚克力。
+ * 3. 名字不可读（1.19.x，`MaterialType` 与 `SpwWindowStyle` 都是单码点混淆名）→
+ *    退回历史行为：`SpwWindowStyle` 能取到就视为有材质。这条不精确（分不出云母），
+ *    但它在 1.19.x 上一直是实际生效的行为，保持它才不会给老版本引入回归。
+ *
+ * @param materialType [Host.materialType] 的原值，读不到为 null
+ * @param windowStyle [Host.windowStyle] 的原值，取不到时为 "None"
+ */
+internal fun materialOf(
+    materialType: String?,
+    windowStyle: String?,
+): HostMaterial {
+    val style = windowStyle.orEmpty()
+    if (style == "None") return HostMaterial.NONE
+
+    val readable = materialType?.takeIf { isReadableName(it) }
+    if (readable != null) {
+        return when {
+            readable == "None" -> HostMaterial.NONE
+            readable.contains("Mica", ignoreCase = true) -> HostMaterial.MICA
+            readable.contains("Glass", ignoreCase = true) -> HostMaterial.BLURRY_GLASS
+            readable.contains("Premium", ignoreCase = true) -> HostMaterial.PREMIUM
+            else -> HostMaterial.ACRYLIC
+        }
+    }
+    return if (style.isEmpty()) HostMaterial.NONE else HostMaterial.ACRYLIC
+}
+
+/** 混淆后的枚举名是单个非 ASCII 码点；可读名只含 ASCII 字母。 */
+internal fun isReadableName(name: String): Boolean = name.isNotEmpty() && name.all { it in 'A'..'Z' || it in 'a'..'z' }

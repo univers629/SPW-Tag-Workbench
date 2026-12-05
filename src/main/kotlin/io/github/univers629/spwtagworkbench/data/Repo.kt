@@ -44,6 +44,7 @@ import io.github.univers629.spwtagworkbench.backend.write.AudioTagWriter
 import io.github.univers629.spwtagworkbench.backend.write.BatchWriter
 import io.github.univers629.spwtagworkbench.core.Diag
 import io.github.univers629.spwtagworkbench.core.Host
+import io.github.univers629.spwtagworkbench.core.LatestOnly
 import io.github.univers629.spwtagworkbench.core.i18n.L10n
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -872,6 +873,23 @@ object Repo {
         }
     }
 
+    /** 播放位置投递闸门：把「每个事件一个主线程协程」压成「排队一次、取最新值」。 */
+    private val positionGate = LatestOnly<Long>()
+
+    /**
+     * 播放进度的合并投递。
+     *
+     * 宿主的位置回调很密（连续 seek / 拖动时尤甚），而 [onPosition] 只记原始值，
+     * 界面真正需要的永远只是「最后一次」。原先每个事件都排一个主线程协程，
+     * 主线程一忙就积压一串已经过期位置；这里合并成一次投递，主线程的工作量与事件数脱钩。
+     */
+    fun postPosition(ms: Long) {
+        if (!positionGate.offer(ms)) return
+        postOnMain {
+            positionGate.take()?.let { onPosition(it) }
+        }
+    }
+
     private var mainScope: CoroutineScope = newMainScope()
 
     private fun newIoScope(): CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -921,6 +939,11 @@ object Repo {
             if (item != null) {
                 withContext(Dispatchers.Main) { onTrackChanged(item) }
             }
+            // 播放状态同样不会被重放：插件在播放途中启用时收不到第一个 true。
+            // 1.20.0 起改为主动查一次；1.19.x 无此 API，返回 null 时保持默认暂停态。
+            HostBridge.isPlayingNow()?.let { playing ->
+                withContext(Dispatchers.Main) { onPlayingChanged(playing) }
+            }
         }
         refreshLibrary()
     }
@@ -938,6 +961,9 @@ object Repo {
      */
     fun onStart() {
         stopped = false
+        // 上一轮 stop() 取消主线程作用域时，闸门可能停在「已安排」：
+        // 不复位的话新实例的位置更新永远进不了投递（值进了、投递不再安排）。
+        positionGate.reset()
         var recreated = false
         if (!scope.isActive) {
             scope = newIoScope()
@@ -970,6 +996,8 @@ object Repo {
         poller = null
         scope.cancel()
         mainScope.cancel()
+        // 主线程作用域已取消，排队的投递不会再执行：闸门必须一起复位
+        positionGate.reset()
         stopped = true
     }
 

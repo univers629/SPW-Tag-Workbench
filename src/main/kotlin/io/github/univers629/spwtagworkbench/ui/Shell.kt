@@ -66,6 +66,7 @@ import io.github.univers629.spwtagworkbench.core.Card
 import io.github.univers629.spwtagworkbench.core.Diag
 import io.github.univers629.spwtagworkbench.core.Glyph
 import io.github.univers629.spwtagworkbench.core.Host
+import io.github.univers629.spwtagworkbench.core.HostMaterial
 import io.github.univers629.spwtagworkbench.core.LocalBottomScrollInset
 import io.github.univers629.spwtagworkbench.core.LocalPalette
 import io.github.univers629.spwtagworkbench.core.Mono
@@ -80,6 +81,7 @@ import io.github.univers629.spwtagworkbench.core.fabCard
 import io.github.univers629.spwtagworkbench.core.fabCardRaised
 import io.github.univers629.spwtagworkbench.core.i18n.L10n
 import io.github.univers629.spwtagworkbench.core.overlaySolid
+import io.github.univers629.spwtagworkbench.core.rememberSaltThemePalette
 import io.github.univers629.spwtagworkbench.core.saltPalette
 import io.github.univers629.spwtagworkbench.data.Drafts
 import io.github.univers629.spwtagworkbench.data.Repo
@@ -188,20 +190,32 @@ fun HostPassthrough() {
  * 只覆盖调用它的子树。顶层侧栏（层级 A）挂在宿主的另一个 composition 里，
  * 拿不到 [PluginOverlay] 提供的色板，会退回 [LocalPalette] 的默认值
  * `darkSolid`（`material = false`）：材质开着但浮层全是不透明色。
+ *
+ * 取色顺序：宿主 SaltUI 主题（1.20.0 起宿主内置未混淆 SaltUI，见
+ * [rememberSaltThemePalette]）→ 插件自带的硬编码配方（1.19.x）→ 兜底不透明。
  */
 @Composable
 internal fun rememberHostPalette(): Palette {
+    val opaque = Settings.forceOpaque
+    val material =
+        remember(ShellState.open) {
+            guardHost("material") { Host.material } ?: HostMaterial.ACRYLIC
+        }
+    // 材质由 AppConfig 判定（SaltTheme 在替换体里报 None，见 hostPalette 注释），
+    // 颜色优先问宿主：拿到就把强调色/文字切到宿主那一套
+    val host = guardHost("saltui") { rememberSaltThemePalette(material = material, forceOpaque = opaque) }
+    if (host != null) return host
+
     val dark = remember(ShellState.open) { guardHost("dark") { Host.detectDark() } ?: true }
-    val style = remember(ShellState.open) { guardHost("style") { Host.windowStyle } ?: "None" }
     // forceOpaque 必须进 key：替换体组合中途抛异常时它会被看门狗改写
-    return remember(dark, style, Settings.forceOpaque) {
+    return remember(dark, material, opaque) {
         guardHost("palette") {
             saltPalette(
                 dark = dark,
-                windowStyle = style,
-                forceOpaque = Settings.forceOpaque,
+                material = material,
+                forceOpaque = opaque,
             )
-        } ?: saltPalette(dark = true, windowStyle = "None", forceOpaque = true)
+        } ?: saltPalette(dark = true, material = HostMaterial.NONE, forceOpaque = true)
     }
 }
 

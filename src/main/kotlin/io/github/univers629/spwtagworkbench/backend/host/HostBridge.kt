@@ -4,6 +4,7 @@
 package io.github.univers629.spwtagworkbench.backend.host
 
 import io.github.univers629.spwtagworkbench.core.Diag
+import io.github.univers629.spwtagworkbench.core.PluginEnv
 import java.lang.reflect.Method
 import java.util.concurrent.ConcurrentHashMap
 
@@ -166,38 +167,94 @@ object HostBridge {
     /**
      * 释放宿主的音频引擎（写盘前必须先做）。
      *
-     * 点位来自开发指南 9.13：PlaybackService.releaseAudioEngine。
-     * 引擎不释放时，正在播放的文件被持有句柄，删除/改名会失败或写坏。
+     * 引擎不释放时，宿主持有正在播放文件的解码句柄，删除/改名会失败或写坏。
+     *
+     * 点位顺序（2026-12-05 在 1.19.0～1.20.0 五个工件上实测）：
+     *
+     * 1. `PlaybackController.releaseAudioEngine()V` —— 五版都在。
+     * 2. `PlaybackService.releaseAudioEngine()V` —— 1.19.x 在；**1.20.0 起改成 suspend**
+     *    （描述符多一个 `Continuation` 参数），所以必须按「参数个数为 0」挑选，
+     *    直接 `getMethod("releaseAudioEngine")` 会抛 `NoSuchMethodException`。
+     *
+     * @return 是否已释放；两条路都不通时返回 false，由调用方决定是否继续写盘。
      */
     fun releaseAudioEngine(): Boolean {
-        val loader = HostBridge::class.java.classLoader
-        val controller =
-            try {
-                Class.forName(PLAYBACK_CONTROLLER, false, loader).getField("INSTANCE").get(null)
-            } catch (t: Throwable) {
-                Diag.log("releaseEngine: 取 PlaybackController 失败 ${t.javaClass.simpleName}")
-                return false
-            }
+        val controller = playbackControllerOrNull()
+        if (controller == null) {
+            Diag.log("releaseEngine: PlaybackController 不可用")
+            return false
+        }
+        invokeRelease(controller, "PlaybackController")?.let { return it }
+
         val service = fieldOfType(controller, PLAYBACK_SERVICE)
         if (service == null) {
             Diag.log("releaseEngine: 找不到 PlaybackService 实例")
             return false
         }
-        val method =
-            try {
-                service.javaClass.getMethod("releaseAudioEngine")
-            } catch (t: Throwable) {
-                Diag.log("releaseEngine: PlaybackService 上没有 releaseAudioEngine()")
-                return false
-            }
+        return invokeRelease(service, "PlaybackService") ?: false
+    }
+
+    /**
+     * 调一次无参 `releaseAudioEngine()`。
+     *
+     * @return 成功或失败；**该类型上没有无参版本**时返回 null，让调用方换下一个点位。
+     */
+    private fun invokeRelease(
+        target: Any,
+        owner: String,
+    ): Boolean? {
+        val release =
+            target.javaClass.methods.firstOrNull { it.name == "releaseAudioEngine" && it.parameterCount == 0 }
+        if (release == null) {
+            val others =
+                target.javaClass.methods
+                    .filter { it.name == "releaseAudioEngine" }
+                    .joinToString { "${it.parameterCount} 参" }
+            Diag.log("releaseEngine: $owner 上没有无参 releaseAudioEngine()（同名方法：$others）")
+            return null
+        }
         return try {
-            method.invoke(service)
-            Diag.log("releaseEngine: 已释放音频引擎")
+            release.invoke(target)
+            Diag.log("releaseEngine: 已释放音频引擎（$owner）")
             true
         } catch (t: Throwable) {
+            // invoke 的异常被包在 InvocationTargetException 里：取 cause 才是宿主真正的报错
             val cause = t.cause ?: t
-            Diag.log("releaseEngine: 调用异常 ${cause.javaClass.simpleName}")
+            Diag.log(
+                "releaseEngine: $owner.releaseAudioEngine 异常 " +
+                    "${cause.javaClass.simpleName}: ${cause.message.orEmpty().take(80)}",
+            )
             false
+        }
+    }
+
+    /**
+     * 主动查询宿主是否在播放。
+     *
+     * `PlaybackExtensionPoint.onIsPlayingChanged` 只在**状态变化**时回调，
+     * 而宿主不重放初始状态：插件在歌曲播放途中被启用时永远收不到第一个 `true`，
+     * 界面就一直是暂停态。1.20.0 起 API 提供了 `WorkshopApi.playback.isPlaying()`
+     * （`@SinceApi("1.20.0", "0.1.0-dev24")`）用来补这个缺口。
+     *
+     * 1.19.x 的宿主没有这个方法，直接调用会抛 `NoSuchMethodError`（Error 而非异常），
+     * 因此**先判版本**再调用；判据之外的异常也吞掉，这里只用于初始化对表。
+     *
+     * @return 宿主报告的播放状态；目标版本不支持或查询失败时为 null（调用方保持原状）
+     */
+    fun isPlayingNow(): Boolean? {
+        if (!HostVersion.atLeast(PluginEnv.hostVersion, 1, 20)) return null
+        val playback =
+            try {
+                com.xuncorp.spw.workshop.api.WorkshopApi.playback
+            } catch (t: Throwable) {
+                Diag.log("isPlaying: 取 WorkshopApi.playback 失败 ${t.javaClass.simpleName}")
+                return null
+            }
+        return try {
+            playback.isPlaying()
+        } catch (t: Throwable) {
+            Diag.log("isPlaying: 查询失败 ${t.javaClass.simpleName} ${t.message.orEmpty().take(60)}")
+            null
         }
     }
 

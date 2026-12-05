@@ -318,7 +318,7 @@ val Salt: Palette @Composable get() = LocalPalette.current
 /**
  * 按宿主窗口材质与深浅取色板。
  *
- * @param windowStyle 宿主 SpwWindowStyle 的名字；"None" 表示材质不可用
+ * @param material 归一后的宿主材质，见 [materialOf]；[HostMaterial.NONE] 表示无材质
  * @param forceOpaque 替换体组合中途抛异常时强制不透明（看门狗置位）
  *
  * 判据只看「宿主有没有材质」，**不看替换体是否接管**。材质配方的页面底是
@@ -330,13 +330,13 @@ val Salt: Palette @Composable get() = LocalPalette.current
  */
 fun saltPalette(
     dark: Boolean,
-    windowStyle: String,
+    material: HostMaterial,
     forceOpaque: Boolean = false,
 ): Palette {
-    val material = !forceOpaque && windowStyle != "None"
-    if (!material) return if (dark) darkSolid else lightSolid
+    val on = !forceOpaque && material != HostMaterial.NONE
+    if (!on) return if (dark) darkSolid else lightSolid
     if (dark) return darkMaterial
-    return if (windowStyle.startsWith("WindowsMica")) lightMica else lightAcrylic
+    return if (material == HostMaterial.MICA) lightMica else lightAcrylic
 }
 
 /**

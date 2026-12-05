@@ -28,8 +28,6 @@ import io.github.univers629.spwtagworkbench.ui.PluginOverlay
 import io.github.univers629.spwtagworkbench.ui.titlebar.TitlebarEntry
 import io.github.univers629.spwtagworkbench.ui.titlebar.TitlebarHost
 import java.nio.file.Files
-import java.util.concurrent.CompletableFuture
-import java.util.concurrent.TimeUnit
 
 /**
  * 内容区接管 + 全局侧栏。
@@ -96,6 +94,17 @@ class MainPlugin(
     @Volatile
     private var generation = 0
 
+    /**
+     * [start] 是否已经返回。
+     *
+     * 宿主只允许「starting or started」状态注册钩子：后台线程在 [start] 还在执行时提交，
+     * 会抛 `IllegalStateException: Hooks require a starting or started plugin`。
+     * 因此后台注册先等这一步（见 [awaitStarted]），等的是「start 已返回」这个事实，
+     * 不是固定睡眠。
+     */
+    @Volatile
+    private var startReturned = false
+
     /** 替换看门狗线程；[stop] 里 interrupt 后短暂 join。 */
     @Volatile
     private var watchdog: Thread? = null
@@ -109,20 +118,34 @@ class MainPlugin(
     private val handleLock = Any()
 
     override fun start() {
+        // start() 在宿主界面线程执行，任何一步变重都会直接卡住宿主，
+        // 所以每一步都在 diag 里留耗时，不依赖主观判断。
+        val startedAt = System.nanoTime()
+        // 后台注册线程靠它判断"start 已经返回"，见 awaitStarted()
+        startReturned = false
         // 实例可能被宿主复用：先复位上一轮留下的生命周期状态。
         // 代次先自增，让上一轮尚未结束的后台回调（顶部按钮 bind）直接作废。
         closed = false
         generation++
         forceOpaqueByReplace = false
         // 先绑定宿主给出的插件 ID 与宿主版本：后面所有落数据目录、按版本选点位的逻辑都依赖它
+        val bindAt = System.nanoTime()
         PluginEnv.bind(
             pluginId = pluginContext.pluginId,
             spwVersion = pluginContext.spwVersion,
             spwChannel = pluginContext.spwChannel.name,
         )
+        val envMs = msSince(bindAt)
+        // 文案表：install 只记语言，真正的 properties 读取在后台预热线程（见 spw-prestart），
+        // 这里只留一次解析语言的耗时。
+        val l10nAt = System.nanoTime()
         L10n.install(HostLanguage.effectiveTag())
-        // 配置体量小、后面的逻辑依赖它，留在启动线程同步读
+        val l10nMs = msSince(l10nAt)
+        val bindMs = msSince(bindAt)
+        // 配置体量小（实测个位毫秒），后面的逻辑依赖它，留在启动线程同步读
+        val settingsAt = System.nanoTime()
         Settings.load()
+        val settingsMs = msSince(settingsAt)
         // forceOpaque 是进程级状态：上一轮替换体失败时被置成 true，宿主复用实例再启用时
         // 它仍然在，界面就会一直不透明。每次启动显式复位。
         Settings.forceOpaque = false
@@ -137,32 +160,70 @@ class MainPlugin(
                 " path=" + pluginContext.pluginPath,
         )
 
+        // 权限查询 + 宿主外观（三条反射 getter）都是小开销，但作为证据一起计时
+        val probeAt = System.nanoTime()
         val canHook =
             runCatching {
                 WorkshopApi.manager.isPermissionGranted(PluginPermission.CLASS_TRANSFORM)
             }.getOrDefault(false)
 
         Diag.log(
-            "canHook=" + canHook + " windowStyle=" + io.github.univers629.spwtagworkbench.core.Host.windowStyle + " dark=" +
+            "canHook=" + canHook + " material=" + io.github.univers629.spwtagworkbench.core.Host.material +
+                " materialType=" + io.github.univers629.spwtagworkbench.core.Host.materialType +
+                " windowStyle=" + io.github.univers629.spwtagworkbench.core.Host.windowStyle + " dark=" +
                 io.github.univers629.spwtagworkbench.core.Host
                     .detectDark(),
         )
+        val probeMs = msSince(probeAt)
 
         // 快捷键先注册：它只依赖 KEY_BINDINGS 权限，不该排在任何可选入口后面 ——
         // 顶部按钮的结构发现实测要 1.2~1.9 秒，排在它后面会让快捷键一起等。
         registerShortcut()
+        val hooksAt = System.nanoTime()
         if (canHook) {
-            mount()
-            registerHostNavigation()
-            // 本函数不再阻塞启动：bind 在极短时间内返回就当场注册，
-            // 否则转后台线程，完成后（且实例仍有效时）再注册。
-            registerTitlebarEntry()
+            if (pointsNeedScan(pluginContext.spwVersion)) {
+                // 未测版本：点位解析要先扫宿主 jar（实测 1.46 秒 / 28 852 方法 / 44 291 类），
+                // 放在界面线程上等于把宿主冻住一轮。整组注册转后台，装完按 closed + 代次复查。
+                Diag.log("perf: 版本未测，点位解析与 Hook 注册转后台线程")
+                val gen = generation
+                kotlin.concurrent.thread(isDaemon = true, name = "spw-hooks") {
+                    if (closed || gen != generation) return@thread
+                    // 扫描不依赖宿主状态，先扫（这里是唯一的重活）
+                    val at = System.nanoTime()
+                    val pointsReady = HostPointResolver.resolveTopLevel() != null
+                    Diag.log("perf: 后台点位解析完成 " + msSince(at) + "ms（层级A=" + pointsReady + "）")
+                    // 注册必须等 start() 返回，否则宿主以「尚未 started」拒绝（见 awaitStarted）
+                    if (!awaitStarted()) {
+                        Diag.log("perf: 后台 Hook 注册时机已失效（已停用或等不到 start 返回）")
+                        return@thread
+                    }
+                    mount()
+                    registerHostNavigation()
+                    registerTitlebarEntry()
+                    Diag.log("perf: 后台 Hook 注册完成 " + msSince(at) + "ms")
+                }
+            } else {
+                // 已测版本：静态点位零扫描，注册留在 start() 线程内同步完成
+                // （Hook 注册属于启动生命周期的一部分，不该整体丢给后台）。
+                mount()
+                registerHostNavigation()
+                registerTitlebarEntry()
+            }
         }
+        val hooksMs = msSince(hooksAt)
 
+        val prestartAt = System.nanoTime()
         // 磁盘扫描与字体加载都不决定「插件能不能用」，一律挪到后台线程。
         // start() 跑在宿主 UI 线程，实测它曾占住 UI 线程 2.58 秒，
         // 宿主首次组合浮层因此被推到 +6.6 秒。
+        val prestartGen = generation
         kotlin.concurrent.thread(isDaemon = true, name = "spw-prestart") {
+            // 停用发生在启动尾部时，本线程不该再发布任何结果
+            if (closed || prestartGen != generation) return@thread
+            // 文案表是界面第一帧就要用的，在这里预热：install 只记语言不读文件，
+            // 真正的读取留到本线程（`t()` 仍有同步兜底，不会露出原始 key）。
+            runCatching { L10n.load() }
+                .onFailure { t -> Diag.log("i18n: 加载失败 ${t.javaClass.simpleName}: ${t.message.orEmpty().take(80)}") }
             // 清掉上次异常退出可能残留的草稿图片临时文件
             runCatching {
                 io.github.univers629.spwtagworkbench.data.Drafts
@@ -198,14 +259,60 @@ class MainPlugin(
         }
         // Repo 的协程作用域在 stop() 里被取消，宿主复用实例再启用时必须先重建生命周期，
         // 否则 bootstrap 与轮询都跑在已取消的 scope 上，界面永远等不到数据。
-        Repo.onStart()
-        Repo.bootstrap()
-        Repo.startPlaybackFollow()
+        //
+        // **不能在启动线程上做**：`Repo` 是 Kotlin object，第一次触碰就会跑它的静态初始化
+        // （聚合器、缓存、批量写入器一整串对象），实测 320ms —— 正是性能页说的
+        // 「属性初始化、类的静态初始化同样不能做这些」。这里换成后台线程，界面立刻可用。
+        val prestartMs = msSince(prestartAt)
+        val repoGen = generation
+        kotlin.concurrent.thread(isDaemon = true, name = "spw-repo") {
+            // 与停用赛跑：onStart 会复位 stopped 并重建作用域，
+            // 若此刻已经停用，重启出来的作用域没有人再取消 —— 必须先确认代次再动手。
+            if (closed || repoGen != generation) return@thread
+            val at = System.nanoTime()
+            Repo.onStart()
+            if (closed || repoGen != generation) {
+                Repo.shutdown()
+                return@thread
+            }
+            Repo.bootstrap()
+            if (closed || repoGen != generation) return@thread
+            Repo.startPlaybackFollow()
+            Diag.log("perf: Repo 启动 " + msSince(at) + "ms")
+        }
         // 启动即探网：网络可达性直接从 diag.log 判断，不需要先操作界面
+        val netGen = generation
         kotlin.concurrent.thread(isDaemon = true, name = "spw-netprobe") {
+            if (closed || netGen != generation) return@thread
             io.github.univers629.spwtagworkbench.backend.net.NetProbe
                 .probe()
         }
+        // 启动耗时汇总：这一行就是"启动有没有卡界面"的实测证据
+        Diag.log(
+            "perf: start 总计 " + msSince(startedAt) + "ms（bind=" + bindMs + "［env=" + envMs +
+                " l10n=" + l10nMs + "］settings=" + settingsMs +
+                " probe=" + probeMs + " hooks=" + hooksMs + " prestart=" + prestartMs + "）",
+        )
+        // 后台注册线程可以动了：宿主从这一刻起把插件当作 started
+        startReturned = true
+    }
+
+    /**
+     * 等 [start] 返回，供后台线程开始注册钩子。
+     *
+     * 宿主对注册时机的要求是「starting or started」：`start()` 在跑的同一线程上注册没问题，
+     * 但后台线程在它返回前提交会被拒绝（实测
+     * `IllegalStateException: Hooks require a starting or started plugin`）。
+     * 这里等的是「start 已返回」这个事件，不靠猜时长；超时或已停用都返回 false。
+     */
+    private fun awaitStarted(): Boolean {
+        val deadline = System.nanoTime() + START_HANDOFF_TIMEOUT_MS * 1_000_000
+        while (!startReturned) {
+            if (closed) return false
+            if (System.nanoTime() > deadline) return false
+            Thread.sleep(START_HANDOFF_POLL_MS)
+        }
+        return !closed
     }
 
     override fun stop() {
@@ -342,6 +449,18 @@ class MainPlugin(
         return if (HostHookPoints.trustedForThisHost(version, size)) "static" else "verify"
     }
 
+    /**
+     * 这个版本的点位是否需要「现扫」。
+     *
+     * 为 true 时 [HostPointResolver] 会建索引校验静态值、失败再结构发现，
+     * 实测一次扫描 1.46 秒（28 852 方法 / 44 291 类）—— 不能放在启动线程上。
+     * 判据与 [pointSource] 共用 [HostHookPoints.trustedForThisHost]，两边永远一致。
+     */
+    private fun pointsNeedScan(version: String?): Boolean = !HostHookPoints.trustedForThisHost(version, hostArtifactSize())
+
+    /** 从 [since]（`System.nanoTime()`）到现在的毫秒数，用于 diag 里的启动耗时。 */
+    private fun msSince(since: Long): Long = (System.nanoTime() - since) / 1_000_000
+
     // ── 快捷键 ────────────────────────────────────────────────────────────────
 
     /**
@@ -411,17 +530,17 @@ class MainPlugin(
     private fun mount() {
         // 层级 A（侧栏、顶部按钮）挂在全局层，与内容区接管互不影响，先装它们
         installTopLevelSidebar()
-        materialAvailable = io.github.univers629.spwtagworkbench.core.Host.windowStyle != "None"
+        materialAvailable = io.github.univers629.spwtagworkbench.core.Host.materialAvailable
         // 界面先挂到浮层钩子上：替换体只是「材质加强」，不该成为界面存在的前提。
         // 同一点位被别的模组替换时（宿主按优先级裁定，优先级较低的一方界面整块消失），这一层仍然在。
         if (!installAppend()) {
             Diag.log("mount: FATAL — afterComposable 失败，插件界面无法挂载")
             return
         }
-        // windowStyle=None（Win10）时替换没有收益，却会让宿主自己的页面（设置/模组管理）
+        // 无材质（Win10 / 宿主关掉材质）时替换没有收益，却会让宿主自己的页面（设置/模组管理）
         // 在"替换 → 看门狗关闭 → 恢复自绘"的一轮里跑到坏掉的组合树上，界面卡在加载态。
         if (!materialAvailable) {
-            Diag.log("mount: windowStyle=None -> 跳过 replace，宿主自绘（不影响宿主页面）")
+            Diag.log("mount: 无材质 -> 跳过 replace，宿主自绘（不影响宿主页面）")
             return
         }
         // 有材质：替换 `AppNavigation` 换取宿主内容隐身。接管点是页面区入口，
@@ -497,13 +616,8 @@ class MainPlugin(
     /**
      * **顶部标题栏召唤按钮**。
      *
-     * bind 要扫描宿主 jar（4 万多个 class），实测 1.2~1.9 秒。这里给启动线程设一个
-     * 极短的预算 [TITLEBAR_BIND_FAST_WAIT_MS]：
-     *
-     * | 情况 | 处理 |
-     * | --- | --- |
-     * | bind 在预算内返回 | 照旧当场同步注册（静态快路径命中时就是这种） |
-     * | 预算内没返回 | **不等**，交给后台线程，bind 完成后按 `closed` + 代次复查再注册 |
+     * bind 要扫描宿主 jar（4 万多个 class，实测 1.2~1.9 秒），而 start() 跑在宿主界面线程上，
+     * 所以这里**一律转后台线程**：不在启动线程上做任何 `Future.get` 之类的等待。
      *
      * 注册晚于宿主本次组合时，按钮会在宿主下一次重组标题栏时出现（标题栏随播放状态
      * 频繁重组），不会影响已有功能 —— 可选入口不值得为它拖住 start()。
@@ -515,28 +629,25 @@ class MainPlugin(
         if (closed) return
         val position = TitlebarDiscovery.Position.fromKey(Settings.titlebarPosition)
         val gen = generation
-        val binding = CompletableFuture.supplyAsync { TitlebarHost.bind(position) }
-        val bound =
-            runCatching {
-                binding.get(TITLEBAR_BIND_FAST_WAIT_MS, TimeUnit.MILLISECONDS)
-            }.getOrNull()
-        if (bound != null) {
-            if (bound) registerTitlebarHook(position) else logTitlebarUnavailable()
-            return
-        }
-        // 慢路径：bind 还在跑。注册放到后台线程，start() 立刻返回。
-        Diag.log("mount: 顶部按钮 bind 超过 ${TITLEBAR_BIND_FAST_WAIT_MS}ms，转后台线程注册（启动不再等待）")
         kotlin.concurrent.thread(isDaemon = true, name = "spw-titlebar-bind") {
-            val ok =
-                runCatching {
-                    binding.get(TITLEBAR_DISCOVERY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                }.getOrDefault(false)
+            val at = System.nanoTime()
+            val ok = runCatching { TitlebarHost.bind(position) }.getOrDefault(false)
             // 停用或已经重新启用过一轮：迟延注册一律作废，否则钩子会装到已停用的实例上
             if (closed || gen != generation) {
                 Diag.log("mount: 顶部按钮 bind 结束时插件已停用/已重启，跳过注册")
                 return@thread
             }
-            if (ok) registerTitlebarHook(position) else logTitlebarUnavailable()
+            if (!ok) {
+                logTitlebarUnavailable()
+                return@thread
+            }
+            // 宿主只接受「start 已返回」之后的注册，见 awaitStarted
+            if (!awaitStarted()) {
+                Diag.log("mount: 顶部按钮注册时机已失效（已停用或等不到 start 返回），跳过")
+                return@thread
+            }
+            registerTitlebarHook(position)
+            Diag.log("perf: 顶部按钮 bind " + msSince(at) + "ms")
         }
     }
 
@@ -899,22 +1010,11 @@ class MainPlugin(
 
         private const val REPLACE_INSTALL_RETRY_MS = 300L
 
-        /**
-         * 顶部按钮 bind 的**同步预算**：启动线程最多只等这么久。
-         *
-         * `TitlebarHost.bind` 命中已测版本的静态快路径时是毫秒级，300ms 足够；
-         * 没命中就转后台线程，start() 不再为这个可选入口等待
-         * （实测全量扫描 1.2~1.9 秒，曾把宿主首次组合推到 +6.6 秒）。
-         */
-        private const val TITLEBAR_BIND_FAST_WAIT_MS = 300L
+        /** 后台注册线程等 [start] 返回的上限；正常是几百毫秒，超时即放弃本次可选入口。 */
+        private const val START_HANDOFF_TIMEOUT_MS = 5_000L
 
-        /**
-         * 顶部按钮结构发现的**总预算**（后台线程用）。
-         *
-         * 扫描宿主 jar 实测约 1～3 秒；超时即放弃顶部按钮，
-         * 不让一个可选入口拖住整个插件启动。
-         */
-        private const val TITLEBAR_DISCOVERY_TIMEOUT_MS = 12_000L
+        /** 等 [start] 返回时的轮询间隔：只等一个布尔翻转，不必更密。 */
+        private const val START_HANDOFF_POLL_MS = 20L
 
         /**
          * 设置页按钮入口：**只打开**，不收起。

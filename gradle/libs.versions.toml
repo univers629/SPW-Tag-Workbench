@@ -1,14 +1,18 @@
 [versions]
-spw-workshop-api = "0.1.0-dev23"
+spw-workshop-api = "0.1.0-dev25"
+# 宿主 1.20.0 内置的 SaltUI 版本：api 0.1.0-dev25 以 api 依赖传递同一版本，
+# 这里显式声明只为让「接入宿主 SaltUI」这件事在构建脚本里可见。
+salt-ui = "3.1.0"
 kotlin = "2.4.20"
-compose = "1.12.1"
+compose = "1.13.0"
 coroutines = "1.10.2"
-skiko = "0.150.1"
+skiko = "0.156.1"
 jaudiotagger = "3.0.1"
 jna = "5.18.1"
 
 [libraries]
 spw-workshop-api = { group = "com.github.Moriafly", name = "spw-workshop-api", version.ref = "spw-workshop-api" }
+salt-ui = { group = "io.github.moriafly", name = "salt-ui", version.ref = "salt-ui" }
 compose-ui = { group = "org.jetbrains.compose.ui", name = "ui", version.ref = "compose" }
 compose-foundation = { group = "org.jetbrains.compose.foundation", name = "foundation", version.ref = "compose" }
 compose-animation = { group = "org.jetbrains.compose.animation", name = "animation", version.ref = "compose" }
