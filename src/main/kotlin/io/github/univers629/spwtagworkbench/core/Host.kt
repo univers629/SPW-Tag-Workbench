@@ -201,6 +201,53 @@ object Host {
     @Composable
     fun rememberNavigator(): Any? = localNavigator?.current
 
+    private val libraryRoutes =
+        setOf(
+            "Track",
+            "MusicLibrary",
+            "Album",
+            "AlbumContent",
+            "Artist",
+            "ArtistContent",
+            "Genre",
+            "GenreContent",
+            "Folder",
+            "FolderContent",
+            "PlaylistContent",
+        )
+
+    // 只缓存方法，路由栈和面板状态必须在组合中读取，以便跟随返回、拖动和播放页动画。
+    private class NavigationAccess(nav: Class<*>) {
+        val stack = nav.getMethod("getNavBackStack")
+        val player = nav.getMethod("getPlayerSheetState")
+
+        // PlayerSheetState 的方法名被混淆，按 SaltUI 返回类型定位。
+        val sheet =
+            player.returnType.methods.single {
+                it.parameterCount == 0 && it.returnType.name == "com.moriafly.salt.ui.BottomSheetState"
+            }
+        val collapsed = sheet.returnType.getMethod("isFullyCollapsed")
+    }
+
+    private val navigationAccess by lazy {
+        guard("Navigator access") {
+            NavigationAccess(Class.forName("com.xuncorp.voxzen.ui.navigation.Navigator", false, loader))
+        }
+    }
+
+    fun showLibraryFab(navigator: Any?): Boolean {
+        navigator ?: return false
+        val access = navigationAccess ?: return false
+        return guard("Navigator library FAB") {
+            val stack = access.stack.invoke(navigator) as List<*>
+            val route = stack.lastOrNull()?.javaClass?.simpleName
+            if (route !in libraryRoutes) return@guard false
+            val player = access.player.invoke(navigator)
+            val sheet = access.sheet.invoke(player)
+            access.collapsed.invoke(sheet) == true
+        } ?: false
+    }
+
     /**
      * 播放条对宽视图的占位方式。
      *

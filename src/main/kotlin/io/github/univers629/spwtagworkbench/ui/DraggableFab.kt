@@ -46,6 +46,7 @@ import kotlinx.coroutines.delay
  */
 @Composable
 fun DraggableFab(
+    visible: Boolean,
     /** 按钮主图标，颜色由 FabButton 按展开状态决定。 */
     icon: @Composable (Color) -> Unit,
     expanded: Boolean,
@@ -66,6 +67,8 @@ fun DraggableFab(
 
     // 纵向下移量（相对「垂直居中」这个基准），单位 px
     var offsetY by remember { mutableStateOf(0f) }
+    // 隐藏时保留拖动位置，移除点击区域并取消贴边计时。
+    if (!visible) return
     // 是否已滑出（只留一半）
     var tucked by remember { mutableStateOf(false) }
     var hovered by remember { mutableStateOf(false) }

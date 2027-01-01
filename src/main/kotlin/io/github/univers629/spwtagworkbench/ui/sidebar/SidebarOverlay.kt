@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,6 +48,7 @@ import io.github.univers629.spwtagworkbench.core.Card
 import io.github.univers629.spwtagworkbench.core.Diag
 import io.github.univers629.spwtagworkbench.core.FieldBox
 import io.github.univers629.spwtagworkbench.core.Glyph
+import io.github.univers629.spwtagworkbench.core.Host
 import io.github.univers629.spwtagworkbench.core.LocalPalette
 import io.github.univers629.spwtagworkbench.core.Salt
 import io.github.univers629.spwtagworkbench.core.Settings
@@ -111,6 +113,7 @@ enum class SidebarLayerLocation { TOP, PAGE }
 /** 侧栏当前所在层级（由 MainPlugin 注册结果决定）。 */
 object SidebarLayerState {
     var location: SidebarLayerLocation = SidebarLayerLocation.PAGE
+    var fabVisible by mutableStateOf(false)
 }
 
 private val PanelWidth = 340.dp
@@ -161,6 +164,17 @@ fun SidebarLayer() {
  */
 @Composable
 fun SidebarHost() {
+    // 导航上下文在页面层读取，顶层侧栏和页面层侧栏共用同一个结果。
+    val navigator = Host.rememberNavigator()
+    val visible by remember(navigator) {
+        derivedStateOf {
+            Settings.sidebarRail && !ShellState.open && !ShellState.onScreen && Host.showLibraryFab(navigator)
+        }
+    }
+    DisposableEffect(visible) {
+        SidebarLayerState.fabVisible = visible
+        onDispose { SidebarLayerState.fabVisible = false }
+    }
     if (SidebarLayerState.location == SidebarLayerLocation.TOP) return
     // 层级 B 在 PluginOverlay 子树内，色板与波纹已在外面提供好
     SidebarContent()
@@ -216,6 +230,7 @@ private fun SidebarContent() {
         // 悬浮召唤按钮：默认停在窗口右侧垂直居中，可上下拖动，
         // 静置后自动贴边半隐，鼠标移过去再滑出来。
         DraggableFab(
+            visible = SidebarLayerState.fabVisible,
             icon = { color ->
                 io.github.univers629.spwtagworkbench.ui.icons.IconMusicTag(
                     color = color,

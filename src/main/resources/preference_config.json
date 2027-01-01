@@ -52,7 +52,7 @@
           "type": "switch",
           "key": "sidebar.rail",
           "title": "显示侧栏悬浮按钮",
-          "summary": "窗口右侧的全局侧边栏召唤按钮",
+          "summary": "仅在曲库浏览页显示，展开播放页或打开工作台时自动隐藏",
           "default_value": true
         },
         {
