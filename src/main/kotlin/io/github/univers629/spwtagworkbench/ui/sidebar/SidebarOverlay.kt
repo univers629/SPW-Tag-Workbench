@@ -30,6 +30,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -77,6 +79,7 @@ import io.github.univers629.spwtagworkbench.ui.icons.IconChevronRight
 import io.github.univers629.spwtagworkbench.ui.rememberHostPalette
 import io.github.univers629.spwtagworkbench.ui.space.CoverThumb
 import io.github.univers629.spwtagworkbench.ui.space.consumeAllPointers
+import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * 侧栏自身的开合。只控制这一个面板，不控制任何页面显隐。
@@ -113,8 +116,10 @@ enum class SidebarLayerLocation { TOP, PAGE }
 /** 侧栏当前所在层级（由 MainPlugin 注册结果决定）。 */
 object SidebarLayerState {
     var location: SidebarLayerLocation = SidebarLayerLocation.PAGE
-    var fabVisible by mutableStateOf(false)
 }
+
+// 两个挂载点可能处于不同的 Compose 快照。只传递布尔值，顶层在自己的组合里订阅。
+private val libraryFabVisible = MutableStateFlow(false)
 
 private val PanelWidth = 340.dp
 private val PanelShape = RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp)
@@ -147,7 +152,8 @@ fun SidebarLayer() {
         // 与 PluginOverlay 保持一致：不画点击波纹
         androidx.compose.foundation.LocalIndication provides NoIndication,
     ) {
-        SidebarContent()
+        val visible by libraryFabVisible.collectAsState()
+        SidebarContent(fabVisible = visible)
     }
 }
 
@@ -171,18 +177,19 @@ fun SidebarHost() {
             Settings.sidebarRail && !ShellState.open && !ShellState.onScreen && Host.showLibraryFab(navigator)
         }
     }
-    DisposableEffect(visible) {
-        SidebarLayerState.fabVisible = visible
-        onDispose { SidebarLayerState.fabVisible = false }
+    if (SidebarLayerState.location == SidebarLayerLocation.TOP) {
+        SideEffect { libraryFabVisible.value = visible }
+        DisposableEffect(Unit) {
+            onDispose { libraryFabVisible.value = false }
+        }
+    } else {
+        SidebarContent(fabVisible = visible)
     }
-    if (SidebarLayerState.location == SidebarLayerLocation.TOP) return
-    // 层级 B 在 PluginOverlay 子树内，色板与波纹已在外面提供好
-    SidebarContent()
 }
 
 /** 两个层级共用的实际内容。 */
 @Composable
-private fun SidebarContent() {
+private fun SidebarContent(fabVisible: Boolean) {
     if (!Settings.sidebarRail) return
 
     val palette = Salt
@@ -230,7 +237,7 @@ private fun SidebarContent() {
         // 悬浮召唤按钮：默认停在窗口右侧垂直居中，可上下拖动，
         // 静置后自动贴边半隐，鼠标移过去再滑出来。
         DraggableFab(
-            visible = SidebarLayerState.fabVisible,
+            visible = fabVisible,
             icon = { color ->
                 io.github.univers629.spwtagworkbench.ui.icons.IconMusicTag(
                     color = color,
